@@ -1,0 +1,85 @@
+#!/bin/sh
+# Minimal `curl` stand-in for tests/install_test.sh.
+#
+# It serves the GitHub URLs used by install.sh from a local directory
+# ($MUXITO_TEST_MIRROR) instead of the network:
+#
+#   <mirror>/latest.json                            -> api .../releases/latest
+#   <mirror>/latest_tag                             -> github.com/.../releases/latest (redirect)
+#   <mirror>/downloads/<tag>/<asset>                -> .../releases/download/<tag>/<asset>
+#
+# Unknown URLs and missing files behave like an HTTP 404 with `-f`.
+set -u
+
+mirror=${MUXITO_TEST_MIRROR:?MUXITO_TEST_MIRROR must be set}
+out=""
+format=""
+url=""
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o)
+            out=$2
+            shift 2
+            ;;
+        -w)
+            format=$2
+            shift 2
+            ;;
+        -H|--proto)
+            shift 2
+            ;;
+        --proto=*|--tlsv1.2|--tlsv1.3|-fsSL|-fsS|-sSL|-f|-s|-S|-L|-fsSLk)
+            shift
+            ;;
+        -*)
+            shift
+            ;;
+        *)
+            url=$1
+            shift
+            ;;
+    esac
+done
+
+printf '%s\n' "$url" >> "$mirror/curl.log"
+
+not_found() {
+    printf 'curl: (22) The requested URL returned error: 404\n' >&2
+    exit 22
+}
+
+# emit SOURCE [EFFECTIVE_URL]
+emit() {
+    if [ -n "$out" ] && [ "$out" != "/dev/null" ]; then
+        cat "$1" > "$out" || exit 23
+    elif [ -z "$out" ]; then
+        cat "$1" || exit 23
+    fi
+    case "$format" in
+        *url_effective*) printf '%s' "${2:-$url}" ;;
+    esac
+}
+
+base="https://github.com/AkshitGupta2002/muxito"
+
+case "$url" in
+    "https://api.github.com/repos/AkshitGupta2002/muxito/releases/latest")
+        [ -f "$mirror/latest.json" ] || not_found
+        emit "$mirror/latest.json"
+        ;;
+    "$base/releases/latest")
+        [ -f "$mirror/latest_tag" ] || not_found
+        tag=$(cat "$mirror/latest_tag")
+        emit /dev/null "$base/releases/tag/$tag"
+        ;;
+    "$base/releases/download/"*)
+        asset=${url#"$base/releases/download/"}
+        [ -f "$mirror/downloads/$asset" ] || not_found
+        emit "$mirror/downloads/$asset"
+        ;;
+    *)
+        not_found
+        ;;
+esac
+exit 0

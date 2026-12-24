@@ -29,30 +29,50 @@ Related documents: [installation](installation.md),
 
 ## 1. Installation
 
-You need Linux (WSL 2 works), tmux, and — if you build from source — Rust 1.85
-or newer. You do **not** need root, a configuration file or any background
-service.
+You need Linux (WSL 2 works) and tmux. You do **not** need root, a
+configuration file, a background service, or — for the normal installation —
+Rust or Cargo.
+
+Install the prebuilt binary with one command:
 
 ```bash
-# from a checkout of the repository
+curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.sh | sh
+```
+
+The installer detects your platform, downloads the latest release archive,
+verifies its SHA-256 checksum, checks that the binary can run on your system
+and installs it as `~/.local/bin/muxito`. Use `--version v0.2.0` to pin a
+release, `--no-gpu` for the build without NVIDIA/NVML support and `--dir PATH`
+to install somewhere else:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.sh \
+  | sh -s -- --version v0.2.0 --no-gpu
+```
+
+Running the same command again updates muxito. To remove it:
+`rm ~/.local/bin/muxito`. If `~/.local/bin` is not on your `PATH`, the
+installer prints the line to add to your shell profile; it does not edit the
+file itself.
+
+**Build from source** (only if you prefer Cargo; Rust 1.85 or newer):
+
+```bash
+git clone https://github.com/AkshitGupta2002/muxito.git
+cd muxito
 cargo build --release            # produces target/release/muxito
 cargo install --path . --locked  # installs ~/.cargo/bin/muxito
+cargo install --path . --locked --no-default-features   # without NVIDIA/NVML
 ```
 
-To build without NVIDIA/NVML support:
+The no-GPU build behaves identically, except that GPU columns show `N/A` and
+NVML is never loaded (saving the ~22 MiB of resident memory the driver library
+maps into the process).
 
-```bash
-cargo install --path . --locked --no-default-features
-```
-
-That binary behaves identically, except that GPU columns show `N/A` and NVML is
-never loaded (saving the ~22 MiB of resident memory the driver library maps
-into the process).
-
-If `muxito` is not found after installing, `~/.cargo/bin` is missing from your
-`PATH`; see [installation](installation.md#path-troubleshooting) for the fix,
-updating and uninstalling. Standalone release binaries are produced for version
-tags; crates.io and Homebrew packages do not exist yet.
+If `muxito` is not found after a Cargo install, `~/.cargo/bin` is missing from
+your `PATH`; see [installation](installation.md#path-troubleshooting). Manual
+archive downloads and platform notes are in
+[installation.md](installation.md). muxito is not on crates.io or Homebrew.
 
 Check the installation:
 

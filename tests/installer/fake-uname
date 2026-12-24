@@ -1,0 +1,19 @@
+#!/bin/sh
+# Minimal `uname` stand-in for tests/install_test.sh: reports the platform
+# configured for the test case, so unsupported systems can be simulated.
+set -u
+
+os=${MUXITO_TEST_OS:-Linux}
+arch=${MUXITO_TEST_ARCH:-x86_64}
+
+case "${1:-}" in
+    -m)
+        printf '%s\n' "$arch"
+        ;;
+    -a)
+        printf '%s host %s\n' "$os" "$arch"
+        ;;
+    *)
+        printf '%s\n' "$os"
+        ;;
+esac

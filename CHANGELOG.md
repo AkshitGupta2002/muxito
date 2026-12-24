@@ -4,6 +4,28 @@ All notable changes to muxito are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **`install.sh`**: one-command installer for the prebuilt Linux x86_64 binary
+  (`curl -fsSL …/install.sh | sh`). It resolves the latest or a pinned
+  (`--version`) GitHub release, downloads the archive over HTTPS, verifies the
+  published SHA-256 checksum, inspects the archive before extracting it,
+  checks glibc and shared-library compatibility, installs into `~/.local/bin`
+  (`--dir` to override), supports `--no-gpu`, and reports missing `tmux`/`ssh`
+  and `PATH` settings. It never uses `sudo`, never edits shell profiles and
+  never compiles from source.
+- Installer tests (`tests/install_test.sh`) with a local fake GitHub release
+  mirror (`tests/installer/fake-curl`, `tests/installer/fake-uname`), run in CI
+  without network access.
+
+### Changed
+
+- Installation docs now lead with the one-command binary install; Cargo
+  builds moved to a "Build from source" section. Ordinary users do not need
+  Rust or Cargo.
+
 ## [0.2.0] - 2026-12-24
 
 First public release. Extends the local dashboard of 0.1.0 with agentless SSH

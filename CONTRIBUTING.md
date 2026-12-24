@@ -51,9 +51,12 @@ src/
     history.rs           bounded history, events, timeline
   ui/                    ratatui rendering: overview, grid, inspector, theme
 tests/                   CLI and SSH integration tests (isolated tmux servers)
+tests/install_test.sh    tests for install.sh (fake GitHub release mirror)
+tests/installer/         fake curl/uname used by the installer tests
 examples/bench_synthetic.rs  synthetic engine benchmark
 benchmarks/              release-binary measurement script
 docs/                    user and developer documentation
+install.sh               one-command binary installer (POSIX sh)
 ```
 
 ## Build, format, lint, test
@@ -77,6 +80,7 @@ Useful extras:
 cargo run --release --example bench_synthetic   # engine cost per cycle
 sh benchmarks/measure.sh                        # release binary on 5 sessions
 sh docs/assets/capture-text.sh                  # regenerate docs/assets/*.txt
+sh tests/install_test.sh                        # installer tests (needs a release build)
 ```
 
 ## Tests

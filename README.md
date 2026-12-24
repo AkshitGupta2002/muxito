@@ -38,6 +38,9 @@ connections — to the network.
   prompt and `~/.ssh/config` all work as usual.
 - **Multi-host dashboards**: local and remote sessions side by side, with
   per-host isolation and stale-data markers.
+- **One-command installation**: `curl -fsSL …/install.sh | sh` downloads a
+  prebuilt Linux x86_64 binary, checks its SHA-256 checksum and installs it —
+  no Rust, Cargo or compiler involved.
 - **A single small executable**: ~1.4 MiB release binary, ~4 MiB resident
   without GPU monitoring. No daemon, no database, no browser, no Python
   runtime, no web server.
@@ -112,6 +115,7 @@ screenshots are committed yet.
 | Local monitoring | tmux and a running tmux server |
 | Remote monitoring | an OpenSSH client (`ssh`) on the machine running muxito; `tmux`, `/proc` and a POSIX shell on the monitored hosts |
 | Optional GPU metrics | NVIDIA driver with NVML locally, or an existing `nvidia-smi` on remote hosts |
+| Installing the prebuilt binary | Linux x86_64 with `curl`, `tar` and `sha256sum`; **no Rust or Cargo needed** |
 | Building from source | Rust 1.85 or newer with `cargo` (no C compiler needed — NVML is loaded at runtime) |
 | Not required | root, a browser, a database, Python, or any agent on remote hosts |
 
@@ -130,53 +134,58 @@ remote GPU numbers — `nvidia-smi`.
 
 ## Installation
 
-Rust 1.85+ is only needed when you install from source. If you do not have it
-yet, install it per-user (no root) and open a new shell:
+Ordinary users do not need Rust, Cargo, Git or a compiler: install the
+prebuilt Linux x86_64 binary with one command.
+
+### One-command install
 
 ```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.sh | sh
 ```
 
-Replace `AkshitGupta2002` below with the GitHub account hosting the repository.
+The script detects the platform, downloads the latest release archive from
+GitHub over HTTPS, verifies its SHA-256 checksum, checks that the binary can
+run on this system (glibc and shared libraries) and installs it as
+`~/.local/bin/muxito`. It needs only `curl`, `tar` and `sha256sum`, never uses
+`sudo`, never edits your shell profile and never compiles anything.
 
-### Method A — clone and install
+```text
+muxito installer
+
+Platform: Linux x86_64
+Release: v0.2.0
+Downloading release archive...
+Verifying checksum... OK
+Installing... OK
+
+muxito 0.2.0 installed successfully.
+
+Run: muxito
+```
+
+| Option | Effect |
+| --- | --- |
+| `--version <TAG>` | install a specific release, for example `--version v0.2.0` (or `0.2.0`) |
+| `--no-gpu` | install the build without NVIDIA/NVML support |
+| `--dir <PATH>` | install into `<PATH>` instead of `~/.local/bin` |
+| `--help` | show usage |
+
+If `~/.local/bin` is not on your `PATH`, the installer prints the exact
+`export` line and the line to add to `~/.bashrc` or `~/.zshrc`; you run it, the
+installer never modifies your shell files. It also warns (and continues) when
+`tmux` or `ssh` is missing and explains what each is needed for.
+
+The script can be read before it is run:
 
 ```bash
-git clone https://github.com/AkshitGupta2002/muxito.git
-cd muxito
-cargo install --path . --locked      # installs ~/.cargo/bin/muxito
-muxito
+curl -fsSL -o install.sh https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.sh
+less install.sh
+sh install.sh
 ```
 
-### Method B — install directly from GitHub
+### Manual binary download (without the script)
 
-```bash
-cargo install --git https://github.com/AkshitGupta2002/muxito.git --locked
-muxito
-```
-
-To install a specific release instead of the current main branch, pin the tag:
-
-```bash
-cargo install --git https://github.com/AkshitGupta2002/muxito.git --tag v0.2.0 --locked
-```
-
-### Method C — build without GPU support
-
-```bash
-git clone https://github.com/AkshitGupta2002/muxito.git
-cd muxito
-cargo install --path . --locked --no-default-features
-muxito
-```
-
-This binary shows `N/A` in the GPU columns and never loads `libnvidia-ml`
-(about 22 MiB less resident memory). Everything else is identical. The same
-flag works with `cargo install --git ...`.
-
-### Method D — standalone release binary (no Rust needed)
-
-Every version tag such as `v0.2.0` produces two archives on the
+Every version tag such as `v0.2.0` publishes two archives on the
 [GitHub Releases](https://github.com/AkshitGupta2002/muxito/releases) page:
 
 ```text
@@ -188,7 +197,7 @@ SHA256SUMS
 ```
 
 Each archive contains the `muxito` executable, `LICENSE`, `README.md`,
-`CHANGELOG.md` and an `INSTALL.txt`. To install:
+`CHANGELOG.md` and an `INSTALL.txt`:
 
 ```bash
 sha256sum -c muxito-v0.2.0-linux-x86_64.tar.gz.sha256
@@ -198,15 +207,36 @@ install -m 755 muxito-v0.2.0-linux-x86_64/muxito ~/.local/bin/muxito
 muxito --version
 ```
 
-If `~/.local/bin` is not on your `PATH`, add it in `~/.bashrc` (or `~/.zshrc`):
+The prebuilt binaries are built on `ubuntu-latest` for x86_64 and link against
+glibc; they run on distributions with that glibc (2.39) or newer. On older
+systems, build from source.
+
+### Build from source
+
+Rust 1.85 or newer is needed **only** for this route; install it per-user (no
+root) and open a new shell:
 
 ```bash
-export PATH="$HOME/.local/bin:$PATH"
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-The release binaries are built on `ubuntu-latest` for x86_64 and link against
-glibc; they run on distributions with that glibc (2.39) or newer. On older
-systems, build from source (method A, B or C).
+```bash
+# clone and install
+git clone https://github.com/AkshitGupta2002/muxito.git
+cd muxito
+cargo install --path . --locked        # installs ~/.cargo/bin/muxito
+
+# or install directly from GitHub, optionally pinned to a release tag
+cargo install --git https://github.com/AkshitGupta2002/muxito.git --locked
+cargo install --git https://github.com/AkshitGupta2002/muxito.git --tag v0.2.0 --locked
+
+# without NVIDIA/NVML support (either route)
+cargo install --path . --locked --no-default-features
+```
+
+The no-GPU build shows `N/A` in the GPU columns and never loads
+`libnvidia-ml` (about 22 MiB less resident memory); everything else is
+identical.
 
 ### Verify
 
@@ -219,19 +249,22 @@ muxito               # interactive dashboard; q quits
 ### Update
 
 ```bash
-# source install (method A or C)
+# one-command install: run the same command again, or pin a version
+curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.sh | sh -s -- --version v0.2.0
+
+# source install
 cd muxito && git pull
 cargo install --path . --force --locked
 
-# standalone binary (method D): download the new archive, verify, then
-install -m 755 muxito-vX.Y.Z-linux-x86_64/muxito ~/.local/bin/muxito
+# manual download: download, verify and install the new archive again
 ```
 
 ### Uninstall
 
 ```bash
-cargo uninstall muxito          # removes ~/.cargo/bin/muxito
-rm -f ~/.local/bin/muxito       # if you installed a standalone binary
+rm ~/.local/bin/muxito          # one-command install or manual download
+cargo uninstall muxito          # source install (~/.cargo/bin/muxito)
 ```
 
 muxito keeps no configuration, cache or data files, so there is nothing else

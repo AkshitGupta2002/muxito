@@ -30,6 +30,25 @@ Below roughly 90×22 columns the dashboard switches to a compact layout that
 drops columns and detail. Widen the terminal (or the tmux pane muxito runs in).
 Previews are capped at 240 characters per line and `--preview-lines` lines.
 
+## Installer
+
+The one-command installer (`install.sh`, see
+[installation.md](installation.md#quick-install-one-command)) reports failures
+as `muxito-install: error: …` and exits non-zero without touching an existing
+installation.
+
+| Message | Cause and fix |
+| --- | --- |
+| `checksum mismatch for muxito-…` | The download was truncated or altered, or the published `.sha256` is wrong. Nothing was installed. Retry; if it persists, verify by hand and open an issue. |
+| `download failed: … 404` | The release tag has no linux-x86_64 asset (typo in `--version`?) or the network is blocked. Check the tags on the releases page. |
+| `unsupported architecture: aarch64` | Release binaries exist for x86_64 only; build from source. |
+| `macOS is not supported yet` | Native macOS support is planned for a future release; use Linux, WSL 2 or a container. |
+| `needs glibc 2.39 but this system has glibc …` | The distribution is older than the build runner. Build from source (Rust 1.85 or newer). |
+| `… exists and does not look like a muxito binary` | Another file named `muxito` is already in the install directory. Remove it or pass `--dir`. |
+| `required command not found: …` | Install the missing tool (`curl`, `tar`, `sha256sum`/`shasum`). |
+| `muxito: command not found` after installing | `~/.local/bin` is not on your `PATH`; the installer prints the exact `export` line to add. |
+| `tmux was not found on PATH` / `ssh was not found on PATH` | Warnings only: the binary is installed, but local monitoring needs tmux and remote hosts need an OpenSSH client. |
+
 ## tmux
 
 ### `muxito: warning: tmux: tmux executable not found in PATH`
