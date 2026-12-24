@@ -1,0 +1,40 @@
+ MUXITO 0.2.0 localhost tmux 3.6 · socket /tmp/muxito-shot-demo-264054.sock  [1] *Overview* [2] Grid [3] Inspect  sample <1s ago
+ 5 sessions | 6 panes | 12 tmux processes | 12 threads  |  tmux CPU 10%  RAM 58.9M  VRAM N/A
+ HOST CPU   1% [░░░░░░░░░░░░░░] 8c  RAM 2.0 GiB / 6.7 GiB [████░░░░░░░░░░] SWAP 0 B / 2.0 GiB
+ GPU disabled (--no-gpu)  LOAD 0.61 0.73 0.62
+┌ SESSIONS 1-5 of 5 (5 total) · sort NAME↑ · filter - · pinned 0 ──────────────────────────────────────────────────────────────────────────┐
+│SESSION                                                             ID       CPU      RAM     VRAM  PROC PANE   UPTIME ATT   STATE        │
+│backend                                                             $4        0%    19.6M      N/A     4    2 17s      no    QUIET        │
+│build                                                               $3        0%    10.0M      N/A     2    1 17s      no    QUIET        │
+│experiment                                                          $2        0%     9.7M      N/A     2    1 17s      no    ACTIVE       │
+│preprocessing                                                       $1       10%     9.7M      N/A     2    1 17s      no    ACTIVE       │
+│simulation                                                          $0        0%     9.9M      N/A     2    1 17s      no    QUIET        │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌ PREVIEW experiment · %2 sh · 0% · ACTIVE · <1s───────────────────────────────────────────────────────────────────────────────────────────┐
+│Progress: 6%                                                                                                                              │
+│Iteration 7 complete                                                                                                                      │
+│Progress: 7%                                                                                                                              │
+│Iteration 8 complete                                                                                                                      │
+│Progress: 8%                                                                                                                              │
+│Iteration 9 complete                                                                                                                      │
+│Progress: 9%                                                                                                                              │
+│                                                                                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ [1] Overview [2] Grid [3] Inspect [/] Filter [c] CPU [m] RAM [g] VRAM [n] Name [p] Pin [Space] Freeze [z] Expand [r] Refresh [?] Help [q] Q

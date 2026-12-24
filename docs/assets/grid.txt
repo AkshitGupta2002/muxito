@@ -1,0 +1,40 @@
+ MUXITO 0.2.0 localhost tmux 3.6 · socket /tmp/muxito-shot-demo-264054.sock  [1] Overview [2] *Grid* [3] Inspect  sample <1s ago
+ 5 sessions | 6 panes | 12 tmux processes | 12 threads  |  tmux CPU 10%  RAM 59.5M  VRAM N/A
+ HOST CPU   0% [░░░░░░░░░░░░░░] 8c  RAM 2.0 GiB / 6.7 GiB [████░░░░░░░░░░] SWAP 0 B / 2.0 GiB
+ GPU disabled (--no-gpu)  LOAD 0.62 0.72 0.62
+┌ ★ backend · · 1s ──────────────────────────────────────────────────┐┌ ★ build · 1s ──────────────────────────────────────────────────────┐
+│ CPU 0%  RAM 19.6M  VRAM N/A  POSS.ERROR                            ││ CPU 0%  RAM 9.8M  VRAM N/A  ACTIVE                                 │
+│ %4 sh · 2 panes · 4 procs                                          ││ %3 sh · 1 panes · 2 procs                                          │
+│backend step 44 started                                             ││compiling crate 29 (release)                                        │
+│backend step 45 started                                             ││compiling crate 30 (release)                                        │
+│error: database connection refused                                  ││compiling crate 31 (release)                                        │
+│                                                                    ││                                                                    │
+└────────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────────┘
+┌ ★ experiment · <1s ────────────────────────────────────────────────┐
+│ CPU 0%  RAM 10.2M  VRAM N/A  ACTIVE                                │
+│ %2 sh · 1 panes · 2 procs                                          │
+│Progress: 15%                                                       │
+│Iteration 16 complete                                               │
+│Progress: 16%                                                       │
+│                                                                    │
+└────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ [arrows] Select [Enter] Inspect [p] Pin [Space] Freeze [PgUp/PgDn] Page [ [ ] ] Columns [/] Filter [q] Quit

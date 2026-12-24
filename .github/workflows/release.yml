@@ -1,0 +1,173 @@
+name: Release
+
+# Builds the Linux x86_64 archives for a version tag (for example v0.2.0),
+# attaches checksums and creates (or updates) the matching GitHub Release.
+# Nothing is published to crates.io or any other registry.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: linux-x86_64${{ matrix.suffix }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - features: ""
+            suffix: ""
+          - features: "--no-default-features"
+            suffix: "-nogpu"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version and check it against the tag
+        run: |
+          set -eu
+          arch=$(uname -m)
+          if [ "$arch" != "x86_64" ]; then
+            echo "this workflow builds linux-x86_64 archives, runner is $arch" >&2
+            exit 1
+          fi
+          crate_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$crate_version" ]; then
+            echo "could not read the package version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [ "$crate_version" != "$tag_version" ]; then
+              echo "Cargo.toml says $crate_version but the tag is $GITHUB_REF_NAME" >&2
+              exit 1
+            fi
+            echo "VERSION=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=v$crate_version" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build
+        run: cargo build --locked --release ${{ matrix.features }}
+
+      - name: Verify the binary
+        run: |
+          set -eu
+          BIN=target/release/muxito
+          ls -l "$BIN"
+          test "$("$BIN" --version)" = "muxito ${VERSION#v}"
+          "$BIN" --help > /dev/null
+
+      - name: Package
+        run: |
+          set -eu
+          NAME="muxito-${VERSION}-linux-x86_64${{ matrix.suffix }}"
+          mkdir -p "dist/$NAME"
+          cp target/release/muxito "dist/$NAME/muxito"
+          cp LICENSE README.md CHANGELOG.md "dist/$NAME/"
+          {
+            echo "muxito ${VERSION#v} - ${NAME}"
+            echo
+            echo "Executable: muxito (Linux x86_64, built on ubuntu-latest, glibc 2.39 or newer)"
+            echo
+            echo "1. Verify the archive next to the .sha256 file:"
+            echo
+            echo "     sha256sum -c ${NAME}.tar.gz.sha256"
+            echo
+            echo "2. Unpack it:"
+            echo
+            echo "     tar -xzf ${NAME}.tar.gz"
+            echo
+            echo "3. Install the executable for your current user:"
+            echo
+            echo "     mkdir -p ~/.local/bin"
+            echo "     install -m 755 ${NAME}/muxito ~/.local/bin/muxito"
+            echo
+            echo "4. Make sure ~/.local/bin is on your PATH, for example in ~/.bashrc:"
+            echo
+            echo '     export PATH="$HOME/.local/bin:$PATH"'
+            echo
+            echo "5. Check the installation:"
+            echo
+            echo "     muxito --version     # muxito ${VERSION#v}"
+            echo "     muxito --help"
+            echo
+            echo "Requirements: Linux with tmux for local monitoring, an OpenSSH client"
+            echo "for remote hosts, and an NVIDIA driver only if you want GPU metrics."
+            echo "If your system is older than the glibc of the build runner, build from"
+            echo "source instead (see the README)."
+            echo
+            echo "Documentation: README.md, CHANGELOG.md; full manual in the repository"
+            echo "under docs/user-manual.md. Licence: MIT (see LICENSE)."
+          } > "dist/$NAME/INSTALL.txt"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "$NAME"
+          (cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muxito-linux-x86_64${{ matrix.suffix }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: muxito-linux-x86_64*
+          path: dist
+          merge-multiple: true
+
+      - name: Collect checksums
+        run: |
+          set -eu
+          cat dist/*.tar.gz.sha256 > dist/SHA256SUMS
+          cat dist/SHA256SUMS
+          ls -l dist
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          awk -v ver="$version" '
+            index($0, "## [" ver "]") == 1 { found = 1; next }
+            found && index($0, "## [") == 1 { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "no CHANGELOG.md section for $version" >&2
+            exit 1
+          fi
+
+      - name: Create or update the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          TAG="$GITHUB_REF_NAME"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" \
+              --title "muxito $TAG" \
+              --notes-file release-notes.md \
+              dist/*
+          fi

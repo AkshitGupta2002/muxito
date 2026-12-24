@@ -1,0 +1,12 @@
+# Build output
+/target
+**/*.rs.bk
+
+# Editors and operating systems
+.DS_Store
+*.swp
+*~
+
+# Logs, capture dumps and tmux sockets from local runs
+*.log
+*.sock

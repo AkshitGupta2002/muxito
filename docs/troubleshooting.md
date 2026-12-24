@@ -1,0 +1,169 @@
+# Troubleshooting
+
+This page lists symptoms, what they mean and what to do. Messages from muxito
+start with `muxito: error:` (fatal) or `muxito: warning:` (something was skipped
+and the rest keeps working).
+
+## Installation and startup
+
+### `muxito: command not found`
+
+The binary is not on your `PATH`. After `cargo install --path .` it lives in
+`~/.cargo/bin`; see [installation.md](installation.md#path-troubleshooting).
+`type -a muxito` shows whether an older copy shadows the new one.
+
+### `unexpected argument` or `no such subcommand`
+
+A typo, or an older muxito. `muxito --help` lists the commands and options of
+the version you actually run; `muxito --version` prints its version.
+
+### The terminal is not restored after a crash
+
+muxito restores the alternate screen and cursor on normal exit, on `Ctrl-C` and
+from its panic hook. If the process is killed with `SIGKILL` (`kill -9`),
+typing `reset` or `stty sane` in that terminal recovers it. No tmux session is
+affected.
+
+### Columns are missing or the layout looks cramped
+
+Below roughly 90×22 columns the dashboard switches to a compact layout that
+drops columns and detail. Widen the terminal (or the tmux pane muxito runs in).
+Previews are capped at 240 characters per line and `--preview-lines` lines.
+
+## tmux
+
+### `muxito: warning: tmux: tmux executable not found in PATH`
+
+tmux is not installed, or `PATH` does not include it. muxito keeps running
+with host metrics only:
+
+```text
+$ muxito list
+muxito: warning: tmux: tmux executable not found in PATH
+No tmux sessions on localhost (socket: /tmp/tmux-1000/default).
+```
+
+Install tmux; nothing needs to be restarted or reconfigured.
+
+### `No tmux sessions on <host>` although sessions exist
+
+muxito talks to the tmux server of *your user* on the default socket. Common
+reasons:
+
+- The sessions belong to another user (or were started with `sudo`): muxito
+  cannot see another user's tmux server and does not try.
+- The server uses a custom socket (`tmux -S /path/sock` or a different
+  `TMUX_TMPDIR`): pass the same socket with `--socket /path/sock`.
+
+### Nothing appears at all
+
+No tmux server is running for your user. Start a session (`tmux new -s work`);
+muxito picks it up on the next topology refresh (default 5 s), or immediately
+after `r`.
+
+### A session is missing from the list
+
+Sessions are re-read every topology interval (5 s by default) or on `r`. If it
+is still missing, check that it belongs to the same tmux server (above) and
+that your user can read the server socket directory (`/tmp/tmux-<uid>`).
+
+### Process counts look low, or a single pane shows `N/A`
+
+A pane without a live root process (dead pane, or a process that exited
+mid-cycle) has no metrics and shows `N/A`. Processes that double-forked,
+detached into their own session, or belong to another user are not attributed;
+`muxito all` prints how many processes were not attributable. This is a
+property of process-tree attribution, not an error.
+
+## Resources and indicators
+
+### A session shows `0%` CPU while it is clearly working
+
+- CPU is averaged over the last sampling interval (1 s by default), not since
+  the process started, so short bursts can fall between samples.
+- A process seen for the first time has unknown CPU for one cycle (`N/A`), not
+  0 %. Wait one interval.
+- Very short-lived child processes can exit before their counters are read.
+
+### RAM totals look larger than `free` reports
+
+Memory is summed RSS; shared pages can be counted more than once. A `~` prefix
+marks sessions that share tmux windows. See
+[resource accounting](user-manual.md#7-resource-accounting).
+
+### `POSS.ERROR` appears although nothing is wrong
+
+The indicator is a literal pattern match on captured output (`error:`,
+`panic:`, `failed to `, ...) and a harmless line can match. Open the Inspector
+to see the captured line in the preview; the label is a hint, not a diagnosis.
+
+### `IDLE?` on a session that is doing useful work
+
+`IDLE?` means "low CPU and no observed output change for 60 s", nothing more; a
+computation that does not print is a normal cause. Change the threshold with
+`--idle-cpu` or ignore the label.
+
+## GPU
+
+### GPU columns show `N/A`
+
+In order of likelihood:
+
+1. `--no-gpu` was passed, or the binary was built with `--no-default-features`.
+2. No NVIDIA GPU or driver, so NVML cannot be loaded. Everything else works.
+3. The session's processes hold no GPU memory the driver attributes to them
+   (for example a CUDA context owned by a process that detached from the pane).
+4. **WSL**: the driver may not report per-process GPU memory, so per-session
+   VRAM is `N/A` while the device-wide values (utilization, memory,
+   temperature, power) are still shown.
+5. Remote host: `nvidia-smi` is missing from the remote `PATH`.
+
+Device-wide rows are labelled as device-wide. Per-session GPU *utilization* is
+not available and is not shown.
+
+### muxito uses ~29 MiB resident memory instead of ~4 MiB
+
+Loading `libnvidia-ml` maps roughly 22 MiB into the process. That is the NVML
+driver library, not heap used by muxito's own data structures. Use `--no-gpu`
+(or build with `--no-default-features`) if you do not need GPU figures.
+
+### One-shot commands feel slow with GPU monitoring enabled
+
+Loading NVML takes about 0.5–1.5 s on the development machine. Pass `--no-gpu`
+in scripts that do not need GPU data.
+
+## Remote hosts
+
+The SSH-specific table (authentication, host keys, ports, timeouts,
+`BatchMode`, payload limits) is in
+[remote-monitoring.md](remote-monitoring.md#when-something-goes-wrong). The
+most frequent entries:
+
+| Symptom | Fix |
+| --- | --- |
+| `Permission denied (publickey)` | Test `ssh -p PORT user@host true`; fix keys, agent or `~/.ssh/config`. |
+| `Host key verification failed` | Verify the fingerprint and update `~/.ssh/known_hosts` yourself; muxito never disables verification. |
+| `Connection refused` / `Connection timed out` | Wrong port or unreachable host: check `--port`, `Port` in `~/.ssh/config`, VPN, firewall. |
+| Host marked `!` after a network interruption | Worker calls are non-interactive; restart muxito so it can re-authenticate. |
+| `failed to run ssh: No such file or directory` | The OpenSSH client is not installed where muxito runs. |
+
+### Metrics stopped updating (STALE)
+
+The header shows `(STALE)` when the newest sample is older than three sampling
+intervals. Causes: a busy or stuck tmux server, a suspended machine, or a
+remote connection hanging — every SSH call has a timeout, after which the host
+is marked `!` and its data stays visible as stale. `r` requests an immediate
+sample; the terminal stays responsive throughout.
+
+## Meaning of `N/A`
+
+`N/A` (JSON `null`) means *not available or not known*, never zero. It appears
+when:
+
+- the GPU feature is disabled, or NVML / `nvidia-smi` is unavailable;
+- a pane has no live root process, or no CPU baseline yet;
+- a session has no processes holding GPU memory (VRAM only);
+- a remote host has not delivered a payload yet (its data is stale or an error
+  was reported).
+
+`0%` and `0B` are measured zeros and mean what they say.

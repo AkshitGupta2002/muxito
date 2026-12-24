@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: cargo fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy-test:
+    name: clippy + tests (with and without GPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # The integration tests create isolated tmux servers on private sockets
+      # (they skip themselves when tmux is missing) and the SSH tests use a
+      # fake ssh on PATH, so no network or remote machine is needed.
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Clippy (default features, GPU enabled)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (no default features, no GPU)
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - name: Test (default features, GPU enabled)
+        run: cargo test --locked
+      - name: Test (no default features, no GPU)
+        run: cargo test --locked --no-default-features
+      - name: Synthetic engine benchmark (smoke run)
+        run: cargo run --locked --release --example bench_synthetic
+
+  build-release:
+    name: release build (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo build --locked --release
+        run: cargo build --locked --release
+      - name: Binary info
+        run: |
+          ls -l target/release/muxito
+          target/release/muxito --version
+          file target/release/muxito || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muxito-linux-x86_64
+          path: target/release/muxito
+          if-no-files-found: error

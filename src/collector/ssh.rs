@@ -1,0 +1,994 @@
+//! Agentless SSH collector.
+//!
+//! Muxito never installs anything on remote hosts. It runs the user's own
+//! OpenSSH client (`ssh`) and streams a small read-only POSIX `sh` script to
+//! the remote shell over stdin (`ssh … sh -s -- [+topo] [+gpu]`). The script
+//! prints a plain-text payload with tmux topology, `/proc` data and — when an
+//! existing `nvidia-smi` is available — GPU data. Parsing, attribution,
+//! aggregation and activity classification all run locally on the shared
+//! engine, so remote and local hosts render through the same code path.
+//!
+//! Connection handling:
+//! * All commands reuse one multiplexed OpenSSH connection per target
+//!   (`ControlMaster=auto`, `ControlPath`, `ControlPersist=300`).
+//! * The master connection is established *before* the dashboard enters raw
+//!   mode / the alternate screen (see [`SshTarget::ensure_master`]), so
+//!   OpenSSH can prompt interactively for a password, key passphrase or host
+//!   key confirmation on the user's terminal. Passwords are never stored or
+//!   passed through muxito.
+//! * Every subsequent worker call uses `BatchMode=yes`, so a broken or
+//!   unauthenticated connection fails fast instead of prompting behind the
+//!   dashboard's back. Host-key verification is never disabled.
+//! * All subprocess output is bounded and timed; failures only affect this
+//!   host (`Snapshot` keeps the last good data and records the error).
+
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::collector::payload::{parse_payload, MAX_PAYLOAD_BYTES};
+use crate::collector::procfs::{self, CpuTimes, ProcBaselines};
+use crate::collector::Collector;
+use crate::engine::activity::{apply_basic_activity, Thresholds};
+use crate::engine::aggregation::{aggregate, build_metrics};
+use crate::engine::attribution::attribute;
+use crate::model::{
+    display_id, now_ms, prefixed_id, GpuState, HostEntry, HostInfo, HostMetrics, Snapshot,
+    TmuxPane, TmuxSession, TmuxWindow, Topology,
+};
+
+/// Name of the SSH executable to run. Can be overridden with `MUXITO_SSH` for
+/// testing; the value is used as a program path, never via a shell.
+pub fn ssh_program() -> String {
+    std::env::var("MUXITO_SSH")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "ssh".to_string())
+}
+
+fn fnv1a(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+extern "C" {
+    fn getuid() -> u32;
+}
+
+fn current_uid() -> u32 {
+    // SAFETY: getuid is a pure libc query with no pointer arguments.
+    unsafe { getuid() }
+}
+
+/// Directory holding muxito's own SSH control sockets (private, 0700).
+pub fn control_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join("muxito-control");
+        }
+    }
+    std::env::temp_dir().join(format!("muxito-{}", current_uid()))
+}
+
+fn ensure_control_dir() -> std::io::Result<PathBuf> {
+    let dir = control_dir();
+    if !dir.exists() {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut b = std::fs::DirBuilder::new();
+        b.mode(0o700);
+        b.create(&dir)?;
+    }
+    Ok(dir)
+}
+
+/// Remove muxito's control-socket directory if it is empty. Only muxito's
+/// own directory is touched.
+pub fn cleanup_control_dir() {
+    let _ = std::fs::remove_dir(control_dir());
+}
+
+/// The ephemeral remote collector script.
+///
+/// It is streamed to `ssh <target> sh -s -- <flags>` over stdin and never
+/// written to the remote filesystem. Only read-only commands are used:
+/// `tmux -V`, `tmux list-*`, `/proc` reads and `nvidia-smi --query-*`.
+/// Output is line oriented and bounded by the client (see
+/// [`crate::collector::payload`]).
+pub const REMOTE_SCRIPT: &str = r##"# muxito remote collector - read-only; streamed via stdin; writes no files.
+MODE_TOPO=0
+MODE_GPU=0
+for arg in "$@"; do
+  case "$arg" in
+    +topo) MODE_TOPO=1 ;;
+    +gpu) MODE_GPU=1 ;;
+    +all) MODE_TOPO=1; MODE_GPU=1 ;;
+  esac
+done
+TAB=$(printf '\t')
+printf '#muxito-payload 1\n'
+
+hn=''
+if [ -r /proc/sys/kernel/hostname ]; then
+  IFS= read -r hn < /proc/sys/kernel/hostname
+fi
+if [ -z "$hn" ]; then
+  hn=$(uname -n 2>/dev/null)
+fi
+printf '#host %s\n' "$hn"
+
+if [ -r /proc/sys/kernel/osrelease ]; then
+  IFS= read -r krel < /proc/sys/kernel/osrelease && printf '#kernel %s\n' "$krel"
+fi
+if [ -r /etc/os-release ]; then
+  while IFS= read -r l; do
+    case "$l" in
+      PRETTY_NAME=*) printf '#os %s\n' "${l#PRETTY_NAME=}" ;;
+    esac
+  done < /etc/os-release
+fi
+
+clk=100
+pgsz=4096
+if command -v getconf >/dev/null 2>&1; then
+  c=$(getconf CLK_TCK 2>/dev/null) || c=''
+  [ -n "$c" ] && clk=$c
+  p=$(getconf PAGESIZE 2>/dev/null) || p=''
+  [ -n "$p" ] && pgsz=$p
+fi
+printf '#clk %s %s\n' "$clk" "$pgsz"
+
+if command -v tmux >/dev/null 2>&1; then
+  tv=$(tmux -V 2>/dev/null) || tv=''
+  [ -n "$tv" ] && printf '#tmux %s\n' "$tv"
+  if [ "$MODE_TOPO" = 1 ]; then
+    tmux list-sessions -F "#{session_id}${TAB}#{session_name}${TAB}#{session_created}${TAB}#{session_attached}" 2>/dev/null | while IFS= read -r line; do printf '#session %s\n' "$line"; done
+    tmux list-windows -a -F "#{window_id}${TAB}#{session_id}${TAB}#{window_index}${TAB}#{window_name}${TAB}#{window_active}${TAB}#{window_panes}" 2>/dev/null | while IFS= read -r line; do printf '#window %s\n' "$line"; done
+    tmux list-panes -a -F "#{pane_id}${TAB}#{window_id}${TAB}#{session_id}${TAB}#{pane_index}${TAB}#{pane_pid}${TAB}#{pane_current_command}${TAB}#{pane_current_path}${TAB}#{pane_active}${TAB}#{pane_width}${TAB}#{pane_height}${TAB}#{pane_in_mode}${TAB}#{pane_dead}${TAB}#{pane_title}" 2>/dev/null | while IFS= read -r line; do printf '#pane %s\n' "$line"; done
+  fi
+else
+  printf '#warn tmux not found on remote host\n'
+fi
+
+if [ -r /proc/stat ]; then
+  while IFS= read -r sline; do
+    case "$sline" in
+      "cpu "*)
+        set -- ${sline#cpu}
+        u=${1:-0}; n=${2:-0}; s=${3:-0}; id=${4:-0}; io=${5:-0}; irq=${6:-0}; sirq=${7:-0}; st=${8:-0}
+        printf '#cpuagg %s %s\n' "$((u + n + s + id + io + irq + sirq + st))" "$((id + io))"
+        ;;
+      cpu[0-9]*)
+        rest=${sline#cpu}
+        idx=${rest%% *}
+        set -- ${rest#* }
+        u=${1:-0}; n=${2:-0}; s=${3:-0}; id=${4:-0}; io=${5:-0}; irq=${6:-0}; sirq=${7:-0}; st=${8:-0}
+        printf '#cpucore %s %s %s\n' "$idx" "$((u + n + s + id + io + irq + sirq + st))" "$((id + io))"
+        ;;
+      *) break ;;
+    esac
+  done < /proc/stat
+fi
+
+if [ -r /proc/meminfo ]; then
+  while read -r key val mrest; do
+    case "$key" in
+      MemTotal:|MemAvailable:|MemFree:|SwapTotal:|SwapFree:)
+        printf '#mem %s %s\n' "${key%:}" "$val" ;;
+    esac
+  done < /proc/meminfo
+fi
+
+if [ -r /proc/loadavg ]; then
+  IFS= read -r la lb lc lrest < /proc/loadavg
+  printf '#load %s %s %s\n' "$la" "$lb" "$lc"
+fi
+
+for d in /proc/[0-9]*; do
+  [ -r "$d/stat" ] || continue
+  IFS= read -r line < "$d/stat" || continue
+  pid=${d#/proc/}
+  rest=${line##*) }
+  comm=${line%%)*}; comm=${comm#*(}
+  set -- $rest
+  [ $# -ge 22 ] || continue
+  printf '#proc %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "${2}" "${20}" "${1}" "${12}" "${13}" "${18}" "${22}" "$comm"
+done
+
+if [ "$MODE_GPU" = 1 ] && command -v nvidia-smi >/dev/null 2>&1; then
+  nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null | while IFS= read -r line; do printf '#gpudev %s\n' "$line"; done
+  nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null | while IFS= read -r line; do printf '#gpuproc %s\n' "$line"; done
+  nvidia-smi --query-graphics-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null | while IFS= read -r line; do printf '#gpuproc %s\n' "$line"; done
+fi
+
+printf '#end\n'
+"##;
+
+/// A remote SSH target (destination + optional port) with muxito's own
+/// multiplexing control socket.
+#[derive(Debug, Clone)]
+pub struct SshTarget {
+    /// `user@host` (or `host`) passed to `ssh`; never contains the port.
+    pub destination: String,
+    pub port: Option<u16>,
+    /// Unique tag used to prefix remote tmux ids and to key per-host state.
+    pub tag: String,
+    /// Human readable form: `user@host[:port]`.
+    pub display: String,
+    pub control_path: PathBuf,
+}
+
+impl SshTarget {
+    pub fn new(destination: String, port: Option<u16>, tag: String, display: String) -> Self {
+        let dir = ensure_control_dir().unwrap_or_else(|_| std::env::temp_dir());
+        let control_path = dir.join(format!("c-{:016x}", fnv1a(&display)));
+        Self {
+            destination,
+            port,
+            tag,
+            display,
+            control_path,
+        }
+    }
+
+    fn port_args(port: Option<u16>) -> Vec<String> {
+        match port {
+            Some(p) => vec!["-p".to_string(), p.to_string()],
+            None => Vec::new(),
+        }
+    }
+
+    /// Arguments for worker calls (metrics cycle, pane previews): non
+    /// interactive (`BatchMode=yes`) and multiplexed through the master.
+    fn worker_args(&self) -> Vec<String> {
+        let mut a = vec![
+            "-T".to_string(),
+            "-o".to_string(),
+            "BatchMode=yes".to_string(),
+            "-o".to_string(),
+            "ControlMaster=auto".to_string(),
+            "-o".to_string(),
+            format!("ControlPath={}", self.control_path.display()),
+            "-o".to_string(),
+            "ControlPersist=300".to_string(),
+            "-o".to_string(),
+            "ConnectTimeout=5".to_string(),
+        ];
+        a.extend(Self::port_args(self.port));
+        a
+    }
+
+    /// True (exit 0) when a usable multiplexing master already exists.
+    fn master_alive(&self) -> bool {
+        Command::new(ssh_program())
+            .arg("-S")
+            .arg(&self.control_path)
+            .arg("-O")
+            .arg("check")
+            .args(Self::port_args(self.port))
+            .arg(&self.destination)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Establish the multiplexed master connection for this target.
+    ///
+    /// Must be called on the user's terminal *before* the dashboard enters raw
+    /// mode: OpenSSH then prompts interactively for a password, key
+    /// passphrase or host-key confirmation if needed (muxito never sees or
+    /// stores the secret). Subsequent worker calls reuse the authenticated
+    /// connection via `control_path` without prompting.
+    pub fn ensure_master(&self) -> Result<(), String> {
+        if self.master_alive() {
+            return Ok(());
+        }
+        let _ = ensure_control_dir();
+        let status = Command::new(ssh_program())
+            .arg("-T")
+            .arg("-o")
+            .arg("ControlMaster=yes")
+            .arg("-o")
+            .arg(format!("ControlPath={}", self.control_path.display()))
+            .arg("-o")
+            .arg("ControlPersist=300")
+            .arg("-o")
+            .arg("ConnectTimeout=10")
+            .args(Self::port_args(self.port))
+            .arg(&self.destination)
+            .arg("true")
+            .status()
+            .map_err(|e| format!("failed to run {}: {e}", ssh_program()))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "ssh connection to {} failed (ssh exit status {})",
+                self.display,
+                status.code().unwrap_or(-1)
+            ))
+        }
+    }
+
+    /// Close the multiplexing master connection owned by muxito (if any).
+    pub fn close_master(&self) {
+        let _ = Command::new(ssh_program())
+            .arg("-S")
+            .arg(&self.control_path)
+            .arg("-O")
+            .arg("exit")
+            .args(Self::port_args(self.port))
+            .arg(&self.destination)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    /// Run one batched metrics cycle: stream [`REMOTE_SCRIPT`] over stdin to
+    /// the remote shell and return the raw payload.
+    pub fn run_cycle(&self, flags: &[&str], timeout: Duration) -> Result<String, String> {
+        let mut cmd = Command::new(ssh_program());
+        cmd.args(self.worker_args())
+            .arg(&self.destination)
+            .arg("sh")
+            .arg("-s")
+            .arg("--")
+            .args(flags);
+        let out = run_with_timeout(
+            cmd,
+            Some(REMOTE_SCRIPT.as_bytes()),
+            timeout,
+            MAX_PAYLOAD_BYTES,
+            256 * 1024,
+        )?;
+        if !out.success {
+            return Err(self.ssh_error(&out.stderr, out.code));
+        }
+        if out.stdout_truncated {
+            return Err(format!(
+                "remote payload from {} exceeded {} bytes",
+                self.display, MAX_PAYLOAD_BYTES
+            ));
+        }
+        String::from_utf8(out.stdout)
+            .map_err(|_| format!("remote payload from {} is not valid UTF-8", self.display))
+    }
+
+    /// Capture a pane preview over the multiplexed connection (read-only).
+    pub fn capture_pane(&self, pane_id: &str, scrollback: usize) -> Result<String, String> {
+        let raw = display_id(pane_id);
+        if !valid_pane_id(raw) {
+            return Err(format!("refusing invalid pane id '{raw}'"));
+        }
+        let scrollback = scrollback.min(crate::collector::tmux::MAX_SCROLLBACK);
+        let mut cmd = Command::new(ssh_program());
+        cmd.args(self.worker_args())
+            .arg(&self.destination)
+            .arg("tmux")
+            .arg("capture-pane")
+            .arg("-p")
+            .arg("-J")
+            .arg("-t")
+            .arg(raw);
+        if scrollback > 0 {
+            cmd.arg("-S").arg(format!("-{scrollback}"));
+        }
+        let out = run_with_timeout(
+            cmd,
+            None,
+            Duration::from_secs(5),
+            2 * 1024 * 1024,
+            64 * 1024,
+        )?;
+        if !out.success {
+            return Err(self.ssh_error(&out.stderr, out.code));
+        }
+        if out.stdout_truncated {
+            return Err("remote preview exceeded the size limit".to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn ssh_error(&self, stderr: &[u8], code: i32) -> String {
+        let text = String::from_utf8_lossy(stderr);
+        let line = text
+            .lines()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        if line.is_empty() {
+            format!("ssh to {} failed (exit {})", self.display, code)
+        } else {
+            format!(
+                "ssh to {}: {}",
+                self.display,
+                crate::format::truncate(line, 160)
+            )
+        }
+    }
+}
+
+/// Pane ids are always `%<digits>`; anything else is refused before it can be
+/// passed to a remote command.
+pub fn valid_pane_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    matches!(chars.next(), Some('%'))
+        && id.len() > 1
+        && id.len() <= 12
+        && chars.all(|c| c.is_ascii_digit())
+}
+
+/// Result of running a bounded child process.
+struct CmdOutput {
+    success: bool,
+    code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+}
+
+fn read_capped<R: Read>(mut r: R, cap: usize) -> (Vec<u8>, bool) {
+    let mut buf = [0u8; 8192];
+    let mut out: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() + n <= cap {
+                    out.extend_from_slice(&buf[..n]);
+                } else {
+                    let room = cap.saturating_sub(out.len());
+                    if room > 0 {
+                        out.extend_from_slice(&buf[..room]);
+                    }
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
+/// Spawn `cmd`, optionally feed `stdin_data`, and collect stdout/stderr with
+/// hard size caps and a wall-clock timeout. On timeout the child is killed.
+fn run_with_timeout(
+    mut cmd: Command,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> Result<CmdOutput, String> {
+    cmd.stdin(if stdin_data.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run {}: {e}", ssh_program()))?;
+    if let Some(data) = stdin_data {
+        if let Some(mut si) = child.stdin.take() {
+            // Ignore write errors here: if the child exits early the wait
+            // below reports the real failure.
+            let _ = si.write_all(data);
+        }
+    }
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|pipe| thread::spawn(move || read_capped(pipe, max_stdout)));
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|pipe| thread::spawn(move || read_capped(pipe, max_stderr)));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = out_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = err_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!("ssh timed out after {:.1}s", timeout.as_secs_f32()));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed waiting for ssh: {e}"));
+            }
+        }
+    };
+    let (stdout, stdout_truncated) = out_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_else(|| (Vec::new(), false));
+    let (stderr, _) = err_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_else(|| (Vec::new(), false));
+    Ok(CmdOutput {
+        success: status.success(),
+        code: status.code().unwrap_or(-1),
+        stdout,
+        stderr,
+        stdout_truncated,
+    })
+}
+
+/// Configuration of an SSH host collector.
+#[derive(Debug, Clone)]
+pub struct SshCollectorConfig {
+    pub target: SshTarget,
+    pub interval_ms: u64,
+    pub topology_interval_ms: u64,
+    pub gpu_interval_ms: u64,
+    pub enable_gpu: bool,
+    pub thresholds: Thresholds,
+}
+
+/// Collector for one remote host. Mirrors [`crate::collector::local::LocalCollector`]:
+/// samples through the multiplexed SSH connection, parses the payload and
+/// runs the shared attribution/aggregation engine locally.
+pub struct SshCollector {
+    cfg: SshCollectorConfig,
+    clk_tck: u64,
+    page_size: u64,
+    topology: Option<Topology>,
+    last_topology: Option<Instant>,
+    last_gpu: Option<Instant>,
+    prev_cpu: Option<CpuTimes>,
+    prev_procs: ProcBaselines,
+    prev_sample: Option<Instant>,
+    gpu_state: GpuState,
+    host_info: HostInfo,
+    host_label: String,
+    last_good: Option<Snapshot>,
+    last_error: Option<String>,
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+fn due(last: Option<Instant>, now: Instant, interval_ms: u64) -> bool {
+    match last {
+        None => true,
+        Some(t) => now.duration_since(t).as_millis() as u64 >= interval_ms,
+    }
+}
+
+impl SshCollector {
+    pub fn new(cfg: SshCollectorConfig) -> Self {
+        let gpu_state = if cfg.enable_gpu {
+            GpuState::Unavailable("waiting for GPU sample".to_string())
+        } else {
+            GpuState::Disabled
+        };
+        let host_info = HostInfo {
+            hostname: String::new(),
+            kernel: String::new(),
+            os: String::new(),
+            cpu_count: 0,
+            tmux_version: None,
+            tmux_socket: cfg.target.display.clone(),
+        };
+        let host_label = cfg.target.display.clone();
+        Self {
+            cfg,
+            clk_tck: 100,
+            page_size: 4096,
+            topology: None,
+            last_topology: None,
+            last_gpu: None,
+            prev_cpu: None,
+            prev_procs: ProcBaselines::new(),
+            prev_sample: None,
+            gpu_state,
+            host_info,
+            host_label,
+            last_good: None,
+            last_error: None,
+            failures: 0,
+            retry_at: None,
+        }
+    }
+
+    pub fn target(&self) -> &SshTarget {
+        &self.cfg.target
+    }
+
+    /// Snapshot describing a failed cycle: the last good snapshot (if any)
+    /// with the host error attached, or an empty snapshot with the error.
+    fn error_snapshot(&self, msg: &str) -> Snapshot {
+        let entry = HostEntry {
+            key: self.cfg.target.tag.clone(),
+            label: self.host_label.clone(),
+            destination: Some(self.cfg.target.display.clone()),
+            error: Some(msg.to_string()),
+            sample_ts_ms: self.last_good.as_ref().map(|s| s.sample_ts_ms).unwrap_or(0),
+            is_remote: true,
+        };
+        let warning = format!("{}: {}", self.host_label, msg);
+        match &self.last_good {
+            Some(last) => {
+                let mut s = last.clone();
+                s.hosts = vec![entry];
+                s.warnings = vec![warning];
+                s
+            }
+            None => Snapshot {
+                host_key: self.cfg.target.tag.clone(),
+                host_label: self.host_label.clone(),
+                is_remote: true,
+                hosts: vec![entry],
+                host: self.host_info.clone(),
+                gpu: self.gpu_state.clone(),
+                warnings: vec![warning],
+                ..Snapshot::default()
+            },
+        }
+    }
+
+    fn record_failure(&mut self, now: Instant, msg: String) -> Snapshot {
+        self.failures = self.failures.saturating_add(1);
+        let delay_ms = 1000u64
+            .saturating_mul(1u64 << self.failures.min(6))
+            .clamp(2000, 60_000);
+        self.retry_at = Some(now + Duration::from_millis(delay_ms));
+        self.last_error = Some(msg.clone());
+        self.error_snapshot(&msg)
+    }
+
+    /// Take one remote sample. Never panics; connection or protocol errors
+    /// return the last good snapshot with the error attached and back off
+    /// before the next attempt.
+    pub fn sample(&mut self) -> Snapshot {
+        let now = Instant::now();
+        let ts = now_ms();
+        if let Some(until) = self.retry_at {
+            if now < until {
+                let msg = self
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "connection failed".to_string());
+                return self.error_snapshot(&msg);
+            }
+            self.retry_at = None;
+        }
+
+        let want_topo =
+            self.topology.is_none() || due(self.last_topology, now, self.cfg.topology_interval_ms);
+        let want_gpu = self.cfg.enable_gpu && due(self.last_gpu, now, self.cfg.gpu_interval_ms);
+        let mut flags: Vec<&str> = Vec::new();
+        if want_topo {
+            flags.push("+topo");
+        }
+        if want_gpu {
+            flags.push("+gpu");
+        }
+        let timeout =
+            Duration::from_millis(self.cfg.interval_ms.saturating_mul(3).clamp(2500, 10_000));
+        let text = match self.cfg.target.run_cycle(&flags, timeout) {
+            Ok(t) => t,
+            Err(e) => return self.record_failure(now, e),
+        };
+        let payload = match parse_payload(&text) {
+            Ok(p) => p,
+            Err(e) => return self.record_failure(now, format!("protocol: {e}")),
+        };
+
+        if let Some(c) = payload.clk_tck {
+            if c > 0 {
+                self.clk_tck = c;
+            }
+        }
+        if let Some(p) = payload.page_size {
+            if p >= 1024 {
+                self.page_size = p;
+            }
+        }
+        if !payload.hostname.is_empty() {
+            self.host_label = payload.hostname.clone();
+            self.host_info.hostname = payload.hostname.clone();
+        }
+        self.host_info.kernel = payload.kernel.clone();
+        self.host_info.os = payload.os.clone();
+        self.host_info.tmux_version = payload.tmux_version.clone();
+        if let Some(cpu) = &payload.cpu {
+            self.host_info.cpu_count = cpu.per_core.len();
+        }
+        self.host_info.tmux_socket = self.cfg.target.display.clone();
+        if want_topo {
+            self.topology = Some(build_topology(&payload, &self.cfg.target.tag));
+            self.last_topology = Some(now);
+        }
+        let topo = self.topology.clone().unwrap_or_default();
+
+        // Host metrics from successive CPU counter samples.
+        let (cpu_pct, per_core) = match (&self.prev_cpu, &payload.cpu) {
+            (Some(prev), Some(cur)) => (
+                procfs::cpu_usage_pct(prev, cur),
+                procfs::per_core_usage_pct(prev, cur),
+            ),
+            _ => (None, Vec::new()),
+        };
+        let host_metrics = HostMetrics {
+            ts_ms: ts,
+            cpu_pct,
+            cpu_per_core: per_core,
+            load1: payload.load.0,
+            load5: payload.load.1,
+            load15: payload.load.2,
+            mem_total_kb: payload.mem.total_kb,
+            mem_available_kb: payload.mem.available_kb,
+            mem_used_kb: payload.mem.used_kb(),
+            swap_total_kb: payload.mem.swap_total_kb,
+            swap_used_kb: payload.mem.swap_used_kb(),
+        };
+
+        // Process CPU from counter differences over the actual elapsed time.
+        let elapsed_secs = self
+            .prev_sample
+            .map(|p| now.duration_since(p).as_secs_f64())
+            .unwrap_or(0.0);
+        let procs = &payload.procs;
+        let cpu_map = procfs::compute_cpu_pct(procs, &self.prev_procs, elapsed_secs, self.clk_tck);
+        self.prev_procs = procfs::make_baselines(procs);
+
+        if want_gpu {
+            self.last_gpu = Some(now);
+            self.gpu_state = match &payload.gpu_devices {
+                Some(devs) if !devs.is_empty() => GpuState::Ready {
+                    ts_ms: ts,
+                    devices: devs.clone(),
+                    processes: payload.gpu_processes.clone(),
+                },
+                _ => GpuState::Unavailable(
+                    "no NVIDIA GPU data on remote host (nvidia-smi unavailable or no GPU)"
+                        .to_string(),
+                ),
+            };
+        }
+        let metrics = build_metrics(procs, &cpu_map, &self.gpu_state, self.page_size);
+
+        // Attribution and aggregation with the shared engine.
+        let roots: Vec<(String, Option<u32>)> =
+            topo.panes.iter().map(|p| (p.id.clone(), p.pid)).collect();
+        let excluded: HashSet<u32> = HashSet::new();
+        let attribution = attribute(&roots, procs, &excluded);
+        let mut agg = aggregate(
+            &topo,
+            &attribution,
+            &metrics,
+            &self.gpu_state,
+            &self.cfg.target.tag,
+            &self.host_label,
+        );
+        apply_basic_activity(&mut agg.panes, &mut agg.sessions, &self.cfg.thresholds);
+
+        let hosts = vec![HostEntry {
+            key: self.cfg.target.tag.clone(),
+            label: self.host_label.clone(),
+            destination: Some(self.cfg.target.display.clone()),
+            error: None,
+            sample_ts_ms: ts,
+            is_remote: true,
+        }];
+        let snap = Snapshot {
+            host_key: self.cfg.target.tag.clone(),
+            host_label: self.host_label.clone(),
+            is_remote: true,
+            hosts,
+            host: self.host_info.clone(),
+            host_metrics,
+            gpu: self.gpu_state.clone(),
+            sample_ts_ms: ts,
+            topology_ts_ms: self.topology.as_ref().map(|t| t.ts_ms).unwrap_or(0),
+            sessions: agg.sessions,
+            panes: agg.panes,
+            windows: topo.windows.clone(),
+            combined: agg.combined,
+            process_snapshot_count: procs.len(),
+            excluded_processes: 0,
+            unattributed_processes: attribution.unattributed_processes,
+            warnings: payload.warnings.clone(),
+        };
+        self.prev_cpu = payload.cpu;
+        self.prev_sample = Some(now);
+        self.failures = 0;
+        self.retry_at = None;
+        self.last_error = None;
+        self.last_good = Some(snap.clone());
+        snap
+    }
+}
+
+/// Prefix every tmux id in the remote topology with the host tag so ids stay
+/// unique across hosts; cross references (window/session/pane links) are
+/// prefixed as well.
+fn build_topology(payload: &crate::collector::payload::RemotePayload, tag: &str) -> Topology {
+    let raw = payload.topology();
+    Topology {
+        ts_ms: raw.ts_ms,
+        sessions: raw
+            .sessions
+            .into_iter()
+            .map(|s| TmuxSession {
+                id: prefixed_id(tag, &s.id),
+                ..s
+            })
+            .collect(),
+        windows: raw
+            .windows
+            .into_iter()
+            .map(|w| TmuxWindow {
+                id: prefixed_id(tag, &w.id),
+                session_id: prefixed_id(tag, &w.session_id),
+                ..w
+            })
+            .collect(),
+        panes: raw
+            .panes
+            .into_iter()
+            .map(|p| TmuxPane {
+                id: prefixed_id(tag, &p.id),
+                session_id: prefixed_id(tag, &p.session_id),
+                window_id: prefixed_id(tag, &p.window_id),
+                ..p
+            })
+            .collect(),
+    }
+}
+
+impl Collector for SshCollector {
+    fn sample(&mut self) -> Snapshot {
+        SshCollector::sample(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_script_is_read_only_and_posix() {
+        assert!(REMOTE_SCRIPT.contains("list-sessions -F"));
+        assert!(REMOTE_SCRIPT.contains("list-windows -a -F"));
+        assert!(REMOTE_SCRIPT.contains("list-panes -a -F"));
+        assert!(REMOTE_SCRIPT.contains("tmux -V"));
+        assert!(REMOTE_SCRIPT.contains("nvidia-smi --query-gpu="));
+        assert!(REMOTE_SCRIPT.contains("nvidia-smi --query-compute-apps="));
+        assert!(REMOTE_SCRIPT.contains("#muxito-payload 1"));
+        assert!(REMOTE_SCRIPT.contains("#end"));
+        for forbidden in [
+            "send-keys",
+            "kill-server",
+            "kill-session",
+            "kill-pane",
+            "kill-window",
+            "set-option",
+            "resize-pane",
+            "new-session",
+            "new-window",
+            "split-window",
+            "attach-session",
+            "detach-client",
+            "sudo",
+            "mktemp",
+            "mkdir",
+            "curl",
+            "wget",
+            "python",
+            "[[",
+            "bash",
+            "rm ",
+            "mv ",
+            "cp ",
+        ] {
+            assert!(
+                !REMOTE_SCRIPT.contains(forbidden),
+                "remote script must not contain '{forbidden}'"
+            );
+        }
+        // The only output redirections allowed are to /dev/null (suppressing
+        // stderr of optional tools); nothing is written to remote files.
+        for line in REMOTE_SCRIPT.lines() {
+            if line.contains('>') {
+                assert!(
+                    line.contains("/dev/null"),
+                    "unexpected redirection in remote script: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pane_ids_are_validated_before_use() {
+        assert!(valid_pane_id("%0"));
+        assert!(valid_pane_id("%1234567890"));
+        assert!(!valid_pane_id("%"));
+        assert!(!valid_pane_id("0"));
+        assert!(!valid_pane_id("%1a"));
+        assert!(!valid_pane_id("%1; rm -rf /"));
+        assert!(!valid_pane_id("host|%0"));
+        assert!(!valid_pane_id("%1234567890123"));
+        assert_eq!(display_id("user@host:22|%7"), "%7");
+        assert_eq!(display_id("%7"), "%7");
+    }
+
+    #[test]
+    fn target_arguments_are_safe_and_multiplexed() {
+        let t = SshTarget::new(
+            "user@host.example".to_string(),
+            Some(54322),
+            "user@host.example:54322".to_string(),
+            "user@host.example:54322".to_string(),
+        );
+        assert_eq!(t.destination, "user@host.example");
+        assert_eq!(t.port, Some(54322));
+        let args = t.worker_args();
+        let joined = args.join(" ");
+        assert!(joined.contains("BatchMode=yes"));
+        assert!(joined.contains("ControlMaster=auto"));
+        assert!(joined.contains("ControlPath="));
+        assert!(joined.contains("ControlPersist=300"));
+        assert!(joined.contains("-p 54322"));
+        assert!(!joined.contains("StrictHostKeyChecking"));
+        assert!(!args.contains(&t.destination));
+        assert!(t.control_path.to_string_lossy().contains("c-"));
+
+        let no_port = SshTarget::new(
+            "workstation".to_string(),
+            None,
+            "workstation".to_string(),
+            "workstation".to_string(),
+        );
+        assert!(!no_port.worker_args().contains(&"-p".to_string()));
+        assert_ne!(no_port.control_path, t.control_path);
+    }
+
+    #[test]
+    fn failures_back_off_and_keep_the_last_good_snapshot() {
+        let target = SshTarget::new(
+            "user@unreachable".to_string(),
+            None,
+            "user@unreachable".to_string(),
+            "user@unreachable".to_string(),
+        );
+        let mut c = SshCollector::new(SshCollectorConfig {
+            target,
+            interval_ms: 1000,
+            topology_interval_ms: 5000,
+            gpu_interval_ms: 2000,
+            enable_gpu: false,
+            thresholds: Thresholds::default(),
+        });
+        let first = c.record_failure(Instant::now(), "ssh: connection refused".to_string());
+        assert!(first.hosts[0].error.is_some());
+        assert!(first.warnings[0].contains("connection refused"));
+        assert!(c.retry_at.is_some());
+        // While backing off, sample() returns the cached error without trying
+        // to run ssh.
+        let second = c.sample();
+        assert!(second.hosts[0].error.is_some());
+        assert_eq!(c.failures, 1);
+    }
+}

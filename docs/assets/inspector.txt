@@ -1,0 +1,40 @@
+ MUXITO 0.2.0 localhost tmux 3.6 · socket /tmp/muxito-shot-demo-264054.sock  [1] Overview [2] Grid [3] *Inspect*  sample <1s ago
+ 5 sessions | 6 panes | 12 tmux processes | 12 threads  |  tmux CPU 12%  RAM 58.9M  VRAM N/A
+ HOST CPU   3% [░░░░░░░░░░░░░░] 8c  RAM 2.2 GiB / 6.7 GiB [█████░░░░░░░░░] SWAP 0 B / 2.0 GiB
+ GPU disabled (--no-gpu)  LOAD 0.57 0.71 0.61
+┌ SESSION experiment ($2) ───────────────────────────────┐┌ PANE %2 · sh · 0% · ACTIVE · <1s───────────────────────────────────────────────┐
+│ experiment ($2) ★ pinned  ACTIVE                       ││Iteration 4 complete                                                            │
+│ uptime 37s · created 15:29:46Z · attached no · windows ││Progress: 4%                                                                    │
+│ CPU 0%  RAM 9.9M (RSS est.)  VRAM N/A  procs 2  threads││Iteration 5 complete                                                            │
+│ heuristic: recent CPU activity or observed terminal ou…││Progress: 5%                                                                    │
+│                                                        ││Iteration 6 complete                                                            │
+│                                                        ││Progress: 6%                                                                    │
+│                                                        ││Iteration 7 complete                                                            │
+└────────────────────────────────────────────────────────┘│Progress: 7%                                                                    │
+┌ WINDOWS / PANES ───────────────────────────────────────┐│Iteration 8 complete                                                            │
+│ window 0: sh (@2) [active] 1 pane(s)                   ││Progress: 8%                                                                    │
+│▶ %2 sh  cpu    0%  ram     9.9M  vram      N/A  ACTIVE…││Iteration 9 complete                                                            │
+│                                                        ││Progress: 9%                                                                    │
+│                                                        ││Iteration 10 complete                                                           │
+│                                                        ││Progress: 10%                                                                   │
+└────────────────────────────────────────────────────────┘│Iteration 11 complete                                                           │
+┌ PROCESS HIERARCHY ─────────────────────────────────────┐│Progress: 11%                                                                   │
+│ %2 · sh · 2 shown of 2 process(es) · 2 threads         ││Iteration 12 complete                                                           │
+│ 264064 sh  cpu 0%  ram 1.9M                            ││Progress: 12%                                                                   │
+│ 264575 └ sleep  cpu 0%  ram 8.0M                       ││Iteration 13 complete                                                           │
+│                                                        ││Progress: 13%                                                                   │
+│                                                        ││Iteration 14 complete                                                           │
+│                                                        ││Progress: 14%                                                                   │
+└────────────────────────────────────────────────────────┘│Iteration 15 complete                                                           │
+┌ HISTORY / TIMELINE ────────────────────────────────────┐│Progress: 15%                                                                   │
+│ 36 samples · newest <1s ago                            ││Iteration 16 complete                                                           │
+│ CPU ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁               ││Progress: 16%                                                                   │
+│ RAM ████████████████████████████████████               ││Iteration 17 complete                                                           │
+│ observed events (UTC, newest first; heuristics, not a l││Progress: 17%                                                                   │
+│ 15:30:20Z terminal outp… terminal output changed       ││Iteration 18 complete                                                           │
+│ 15:30:10Z terminal outp… terminal output changed       ││Progress: 18%                                                                   │
+│ 15:30:00Z terminal outp… terminal output changed       ││Iteration 19 complete                                                           │
+│ 15:29:48Z session obser… session observed (1 pane(s))  ││Progress: 19%                                                                   │
+│                                                        ││                                                                                │
+└────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────────────────────────────────┘
+ [up/down] Pane [left/right] Window [/] Search preview [Space] Freeze [z] Expand [Esc] Back [q] Quit
