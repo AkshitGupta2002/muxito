@@ -20,8 +20,17 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 clap = { version = "4", features = ["derive", "wrap_help"] }
 # Machine-readable output for `--json` (justified: low complexity, no derive).
 serde_json = "1"
-# Optional NVIDIA GPU monitoring via NVML (runtime dlopen; not required to build or run).
+
+# Optional NVIDIA GPU monitoring via NVML (runtime dlopen; not required to build
+# or run). Only the Linux local collector uses NVML; macOS and Windows builds do
+# not compile it at all, while remote Linux hosts are still monitored through
+# their own nvidia-smi.
+[target.'cfg(target_os = "linux")'.dependencies]
 nvml-wrapper = { version = "0.13", optional = true }
+
+# macOS local collector: libproc, sysctl and Mach host statistics through libc.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [features]
 default = ["gpu"]

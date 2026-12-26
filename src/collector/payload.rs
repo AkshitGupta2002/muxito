@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use crate::collector::procfs::{CpuTimes, MemInfo, ProcInfo};
+use crate::collector::platform::{CpuTimes, MemInfo, ProcInfo};
 use crate::model::{GpuDevice, GpuProcess, TmuxPane, TmuxSession, TmuxWindow};
 
 /// Maximum accepted payload size in bytes.
@@ -236,16 +236,23 @@ pub fn parse_payload(text: &str) -> Result<RemotePayload, String> {
                     if let (Ok(pid), Ok(ppid)) =
                         (f[0].trim().parse::<u32>(), f[1].trim().parse::<u32>())
                     {
+                        // Remote records use the Linux `/proc` dialect: CPU
+                        // counters in remote clock ticks and RSS in remote
+                        // pages. Convert RSS to bytes here so the engine sees
+                        // platform-independent records.
+                        let page_size = p.page_size.unwrap_or(4096);
+                        let utime: u64 = f[4].trim().parse().unwrap_or(0);
+                        let stime: u64 = f[5].trim().parse().unwrap_or(0);
+                        let rss_pages: u64 = f[7].trim().parse().unwrap_or(0);
                         p.procs.push(ProcInfo {
                             pid,
                             ppid,
-                            comm: f[8].to_string(),
+                            name: f[8].to_string(),
                             state: f[3].trim().chars().next().unwrap_or('?'),
-                            utime: f[4].trim().parse().unwrap_or(0),
-                            stime: f[5].trim().parse().unwrap_or(0),
                             threads: f[6].trim().parse().unwrap_or(1),
-                            start_time: f[2].trim().parse().unwrap_or(0),
-                            rss_pages: f[7].trim().parse().unwrap_or(0),
+                            start_key: f[2].trim().parse().unwrap_or(0),
+                            cpu_ticks: utime.saturating_add(stime),
+                            rss_bytes: rss_pages.saturating_mul(page_size),
                         });
                     }
                 }
@@ -436,13 +443,13 @@ mod tests {
         assert_eq!(p.procs.len(), 2);
         assert_eq!(p.procs[0].pid, 4242);
         assert_eq!(p.procs[0].ppid, 100);
-        assert_eq!(p.procs[0].comm, "python3 (worker)");
+        assert_eq!(p.procs[0].name, "python3 (worker)");
         assert_eq!(p.procs[0].state, 'S');
-        assert_eq!(p.procs[0].utime, 15);
-        assert_eq!(p.procs[0].stime, 5);
+        // utime 15 + stime 5 = 20 ticks; RSS 512 pages of the reported 4096 bytes.
+        assert_eq!(p.procs[0].cpu_ticks, 20);
         assert_eq!(p.procs[0].threads, 4);
-        assert_eq!(p.procs[0].start_time, 98765);
-        assert_eq!(p.procs[0].rss_pages, 512);
+        assert_eq!(p.procs[0].start_key, 98765);
+        assert_eq!(p.procs[0].rss_bytes, 512 * 4096);
         let devs = p.gpu_devices.as_ref().unwrap();
         assert_eq!(devs.len(), 2);
         assert_eq!(devs[0].name, "NVIDIA GeForce RTX 4090");

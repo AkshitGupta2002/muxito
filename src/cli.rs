@@ -392,6 +392,11 @@ impl Cli {
         if self.port.is_some() && remote_count == 0 {
             return Err("--port requires at least one remote host (--host / --hosts)".to_string());
         }
+        if targets.contains(&HostTarget::Local) && !crate::collector::platform::LOCAL_SUPPORTED {
+            return Err(format!(
+                "local monitoring is not supported on this platform; monitor a Linux host over SSH instead, for example: {BIN} --host user@server.example.com"
+            ));
+        }
         if self.socket.is_some() && remote_count > 0 && !targets.contains(&HostTarget::Local) {
             return Err(
                 "--socket only applies to the local host; add 'localhost' to --hosts to monitor it together with remote hosts"

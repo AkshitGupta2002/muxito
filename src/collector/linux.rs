@@ -1,11 +1,22 @@
-//! Native Linux `/proc` readers. No external crates and no subprocesses.
+//! Linux backend of the platform layer: `/proc` readers.
 //!
-//! Parsing is separated from I/O so the parsers can be unit-tested with
-//! fixtures (see the tests at the bottom of this file).
+//! No external crates and no subprocesses: `sysconf` for the clock tick and
+//! page size, then plain file reads. Parsing is separated from I/O so the
+//! parsers can be unit-tested with fixtures (see the tests at the bottom).
+//!
+//! Normalization (see [`crate::collector::platform`]):
+//!
+//! * `ProcInfo::cpu_ticks` = `utime + stime` in clock ticks; `ticks_per_sec`
+//!   is `sysconf(_SC_CLK_TCK)` (USER_HZ, normally 100).
+//! * `ProcInfo::rss_bytes` = `rss` pages × `sysconf(_SC_PAGESIZE)`.
+//! * `ProcInfo::start_key` = `starttime` (clock ticks since boot), which is
+//!   what makes PID reuse detectable.
+//! * Host memory comes from `/proc/meminfo` (kB), load from `/proc/loadavg`.
 
-use std::collections::HashMap;
 use std::fs;
 use std::io;
+
+use crate::collector::platform::{CpuTimes, HostFacts, HostSample, MemInfo, ProcInfo};
 
 extern "C" {
     fn sysconf(name: i32) -> i64;
@@ -37,44 +48,11 @@ pub fn page_size() -> u64 {
     }
 }
 
-/// Metadata of one process from `/proc/<pid>/stat`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProcInfo {
-    pub pid: u32,
-    pub ppid: u32,
-    /// `comm` field, which may contain spaces and parentheses.
-    pub comm: String,
-    pub state: char,
-    pub utime: u64,
-    pub stime: u64,
-    pub threads: u32,
-    /// Start time in clock ticks after boot (PID reuse discriminator).
-    pub start_time: u64,
-    /// Resident set size in pages.
-    pub rss_pages: u64,
-}
-
-impl ProcInfo {
-    pub fn cpu_ticks(&self) -> u64 {
-        self.utime.saturating_add(self.stime)
-    }
-
-    pub fn rss_bytes(&self, page_size: u64) -> u64 {
-        self.rss_pages.saturating_mul(page_size)
-    }
-}
-
-/// One shared snapshot of the process table.
-#[derive(Debug, Clone, Default)]
-pub struct ProcessSnapshot {
-    pub processes: Vec<ProcInfo>,
-}
-
 /// Parse the content of `/proc/<pid>/stat`.
 ///
 /// The `comm` field is enclosed in parentheses and may itself contain spaces
 /// and parentheses, so the field boundary is the *last* `)` on the line.
-pub fn parse_stat(content: &str) -> Option<ProcInfo> {
+pub fn parse_stat(content: &str, page_size: u64) -> Option<ProcInfo> {
     let line = content.trim_end_matches(['\n', '\r']);
     let open = line.find('(')?;
     let close = line.rfind(')')?;
@@ -90,67 +68,55 @@ pub fn parse_stat(content: &str) -> Option<ProcInfo> {
     }
     let state = rest[0].chars().next().unwrap_or('?');
     let ppid = rest[1].parse().ok()?;
-    let utime = rest[11].parse().ok()?;
-    let stime = rest[12].parse().ok()?;
+    let utime: u64 = rest[11].parse().ok()?;
+    let stime: u64 = rest[12].parse().ok()?;
     let threads = rest[17].parse().ok()?;
-    let start_time = rest[19].parse().ok()?;
-    let rss_pages = rest[21].parse().ok()?;
+    let start_time: u64 = rest[19].parse().ok()?;
+    let rss_pages: u64 = rest[21].parse().ok()?;
     Some(ProcInfo {
         pid,
         ppid,
-        comm,
+        name: comm,
         state,
-        utime,
-        stime,
+        start_key: start_time,
+        cpu_ticks: utime.saturating_add(stime),
+        rss_bytes: rss_pages.saturating_mul(page_size),
         threads,
-        start_time,
-        rss_pages,
     })
 }
 
 /// Read `/proc/<pid>/stat`. Returns `None` when the process vanished or is
 /// not readable (permission denied, exited during collection).
-pub fn read_process(pid: u32) -> Option<ProcInfo> {
+pub fn read_process(pid: u32, page_size: u64) -> Option<ProcInfo> {
     let raw = fs::read(format!("/proc/{pid}/stat")).ok()?;
     let text = String::from_utf8_lossy(&raw);
-    parse_stat(&text)
+    parse_stat(&text, page_size)
 }
 
 /// Scan the whole process table exactly once.
 ///
 /// Processes that disappear or cannot be read are skipped; a partial snapshot
 /// is preferable to failing the whole cycle.
-pub fn scan_processes() -> ProcessSnapshot {
+pub fn scan_processes(page_size: u64) -> Vec<ProcInfo> {
     let mut processes = Vec::new();
     let Ok(dir) = fs::read_dir("/proc") else {
-        return ProcessSnapshot { processes };
+        return processes;
     };
     for entry in dir.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !name.bytes().all(|b| b.is_ascii_digit()) || name.is_empty() {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         let Ok(pid) = name.parse::<u32>() else {
             continue;
         };
-        if let Some(info) = read_process(pid) {
+        if let Some(info) = read_process(pid, page_size) {
             processes.push(info);
         }
     }
     processes.sort_by_key(|p| p.pid);
-    ProcessSnapshot { processes }
-}
-
-/// CPU counters from `/proc/stat`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CpuTimes {
-    /// Sum of the first eight fields (user..steal) of the aggregate line.
-    pub total: u64,
-    /// `idle + iowait` of the aggregate line.
-    pub idle: u64,
-    /// `(total, idle)` per logical core.
-    pub per_core: Vec<(u64, u64)>,
+    processes
 }
 
 fn parse_cpu_line(rest: &str) -> Option<(u64, u64)> {
@@ -196,56 +162,6 @@ pub fn parse_cpu_times(content: &str) -> CpuTimes {
 pub fn read_cpu_times() -> io::Result<CpuTimes> {
     let content = fs::read_to_string("/proc/stat")?;
     Ok(parse_cpu_times(&content))
-}
-
-/// Aggregate CPU utilization between two counter samples, in percent summed
-/// over all logical cores (so it can exceed 100 on multi-core hosts).
-pub fn cpu_usage_pct(prev: &CpuTimes, cur: &CpuTimes) -> Option<f32> {
-    let d_total = cur.total.saturating_sub(prev.total);
-    if d_total == 0 {
-        return None;
-    }
-    let d_idle = cur.idle.saturating_sub(prev.idle).min(d_total);
-    let busy = d_total - d_idle;
-    Some((busy as f64 / d_total as f64 * 100.0) as f32)
-}
-
-/// Per-core utilization percentages between two counter samples.
-pub fn per_core_usage_pct(prev: &CpuTimes, cur: &CpuTimes) -> Vec<f32> {
-    let mut out = Vec::with_capacity(cur.per_core.len());
-    for (i, (total, idle)) in cur.per_core.iter().enumerate() {
-        let Some(&(pt, pi)) = prev.per_core.get(i) else {
-            continue;
-        };
-        let d_total = total.saturating_sub(pt);
-        if d_total == 0 {
-            // Idle core with no counter progress: report 0%, keep alignment.
-            out.push(0.0);
-            continue;
-        }
-        let d_idle = idle.saturating_sub(pi).min(d_total);
-        out.push(((d_total - d_idle) as f64 / d_total as f64 * 100.0) as f32);
-    }
-    out
-}
-
-/// Selected fields of `/proc/meminfo`, in kB.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MemInfo {
-    pub total_kb: u64,
-    pub available_kb: u64,
-    pub swap_total_kb: u64,
-    pub swap_free_kb: u64,
-}
-
-impl MemInfo {
-    pub fn used_kb(&self) -> u64 {
-        self.total_kb.saturating_sub(self.available_kb)
-    }
-
-    pub fn swap_used_kb(&self) -> u64 {
-        self.swap_total_kb.saturating_sub(self.swap_free_kb)
-    }
 }
 
 fn meminfo_value(line: &str) -> Option<(String, u64)> {
@@ -302,114 +218,99 @@ pub fn read_loadavg() -> (f32, f32, f32) {
         .unwrap_or((0.0, 0.0, 0.0))
 }
 
-pub fn read_hostname() -> String {
+fn read_hostname() -> String {
     fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "localhost".to_string())
+        .unwrap_or_default()
 }
 
-pub fn read_kernel() -> String {
+fn read_kernel() -> String {
     fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
 }
 
-/// CPU baseline of one process, used to compute counter differences.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProcBaseline {
-    /// `starttime` from `/proc/<pid>/stat`; guards against PID reuse.
-    pub start_time: u64,
-    /// Total CPU ticks (utime + stime) at the time of the baseline sample.
-    pub ticks: u64,
-}
-
-pub type ProcBaselines = HashMap<u32, ProcBaseline>;
-
-/// Build the baseline map for the next sampling cycle.
-pub fn make_baselines(procs: &[ProcInfo]) -> ProcBaselines {
-    procs
-        .iter()
-        .map(|p| {
-            (
-                p.pid,
-                ProcBaseline {
-                    start_time: p.start_time,
-                    ticks: p.cpu_ticks(),
-                },
-            )
+/// Pretty distribution name from `/etc/os-release`.
+fn read_os_name() -> String {
+    fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|content| {
+            content
+                .lines()
+                .find(|l| l.starts_with("PRETTY_NAME="))
+                .map(|l| {
+                    l.trim_start_matches("PRETTY_NAME=")
+                        .trim_matches('"')
+                        .to_string()
+                })
         })
-        .collect()
+        .unwrap_or_else(|| "Linux".to_string())
 }
 
-/// CPU utilization of every process between two samples.
-///
-/// * `100.0` means one fully utilized logical CPU core.
-/// * Uses the *actual* elapsed wall time between the two samples.
-/// * A PID whose `starttime` changed is a different process (PID reuse) and is
-///   not reported here, so it restarts from a fresh baseline.
-/// * Processes without a baseline (newly started or replaced) are absent from
-///   the result: their CPU usage is *unknown* for this cycle, not zero.
-pub fn compute_cpu_pct(
-    cur: &[ProcInfo],
-    prev: &ProcBaselines,
-    elapsed_secs: f64,
-    clk_tck: u64,
-) -> HashMap<u32, f32> {
-    let mut out = HashMap::with_capacity(cur.len());
-    if elapsed_secs <= 0.0 || clk_tck == 0 {
-        return out;
+/// Static facts about the local host.
+pub fn facts() -> HostFacts {
+    HostFacts {
+        hostname: read_hostname(),
+        kernel: read_kernel(),
+        os: read_os_name(),
     }
-    for p in cur {
-        let Some(base) = prev.get(&p.pid) else {
-            continue;
-        };
-        if base.start_time != p.start_time {
-            continue;
-        }
-        let delta = p.cpu_ticks().saturating_sub(base.ticks);
-        let pct = delta as f64 / clk_tck as f64 / elapsed_secs * 100.0;
-        out.insert(p.pid, pct.max(0.0) as f32);
+}
+
+/// One normalized sample of `/proc`.
+pub fn sample() -> HostSample {
+    let page = page_size();
+    HostSample {
+        processes: scan_processes(page),
+        cpu: read_cpu_times().ok(),
+        mem: read_meminfo().unwrap_or_default(),
+        load: read_loadavg(),
+        ticks_per_sec: clock_ticks(),
     }
-    out
+}
+
+/// Number of logical CPUs, from the per-core lines of `/proc/stat`.
+pub fn cpu_count() -> usize {
+    read_cpu_times().map(|c| c.per_core.len()).unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collector::platform::{
+        compute_cpu_pct, cpu_usage_pct, make_baselines, per_core_usage_pct, ProcBaselines,
+    };
 
     const STAT_SIMPLE: &str = "1234 (bash) S 1000 1234 1234 34816 4194304 4194560 123 0 0 0 15 5 0 0 20 0 1 0 98765 123456 512 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0";
 
     #[test]
     fn parses_plain_stat_line() {
-        let p = parse_stat(STAT_SIMPLE).unwrap();
+        let p = parse_stat(STAT_SIMPLE, 4096).unwrap();
         assert_eq!(p.pid, 1234);
-        assert_eq!(p.comm, "bash");
+        assert_eq!(p.name, "bash");
         assert_eq!(p.state, 'S');
         assert_eq!(p.ppid, 1000);
-        assert_eq!(p.utime, 15);
-        assert_eq!(p.stime, 5);
+        // utime 15 + stime 5, in the unit of ticks_per_sec (clock ticks).
+        assert_eq!(p.cpu_ticks, 20);
         assert_eq!(p.threads, 1);
-        assert_eq!(p.start_time, 98765);
-        assert_eq!(p.rss_pages, 512);
-        assert_eq!(p.cpu_ticks(), 20);
-        assert_eq!(p.rss_bytes(4096), 512 * 4096);
+        assert_eq!(p.start_key, 98765);
+        assert_eq!(p.rss_bytes, 512 * 4096);
     }
 
     #[test]
     fn parses_comm_with_spaces_and_parentheses() {
         let line = STAT_SIMPLE.replace("(bash)", "(python3 (worker) pool)");
-        let p = parse_stat(&line).unwrap();
-        assert_eq!(p.comm, "python3 (worker) pool");
+        let p = parse_stat(&line, 4096).unwrap();
+        assert_eq!(p.name, "python3 (worker) pool");
         assert_eq!(p.ppid, 1000);
-        assert_eq!(p.rss_pages, 512);
-        assert_eq!(p.start_time, 98765);
+        assert_eq!(p.rss_bytes, 512 * 4096);
+        assert_eq!(p.start_key, 98765);
     }
 
     #[test]
     fn rejects_truncated_stat_line() {
-        assert!(parse_stat("1234 (bash) S 1 2 3").is_none());
-        assert!(parse_stat("garbage").is_none());
-        assert!(parse_stat("").is_none());
+        assert!(parse_stat("1234 (bash) S 1 2 3", 4096).is_none());
+        assert!(parse_stat("garbage", 4096).is_none());
+        assert!(parse_stat("", 4096).is_none());
     }
 
     #[test]
@@ -463,10 +364,10 @@ mod tests {
 
     #[test]
     fn computes_process_cpu_from_counter_difference() {
-        let mut a = parse_stat(STAT_SIMPLE).unwrap();
-        a.utime = 10;
+        let mut a = parse_stat(STAT_SIMPLE, 4096).unwrap();
+        a.cpu_ticks = 10;
         let mut b = a.clone();
-        b.utime = 30; // 20 ticks in 1 second at 100 Hz == 20% of one core
+        b.cpu_ticks = 30; // 20 ticks in 1 second at 100 Hz == 20% of one core
         let prev = make_baselines(std::slice::from_ref(&a));
         let pct = compute_cpu_pct(std::slice::from_ref(&b), &prev, 1.0, 100);
         assert!((pct[&b.pid] - 20.0).abs() < 0.01);
@@ -478,34 +379,35 @@ mod tests {
 
     #[test]
     fn pid_reuse_resets_instead_of_reporting_garbage() {
-        let mut a = parse_stat(STAT_SIMPLE).unwrap();
-        a.start_time = 100;
-        a.utime = 5000;
+        let mut a = parse_stat(STAT_SIMPLE, 4096).unwrap();
+        a.start_key = 100;
+        a.cpu_ticks = 5000;
         let prev = make_baselines(std::slice::from_ref(&a));
 
         let mut b = a.clone();
-        b.start_time = 999; // different process that reused the pid
-        b.utime = 1;
+        b.start_key = 999; // different process that reused the pid
+        b.cpu_ticks = 1;
         let pct = compute_cpu_pct(std::slice::from_ref(&b), &prev, 1.0, 100);
         assert!(pct.is_empty(), "reused pid must not be compared");
     }
 
     #[test]
     fn new_process_has_unknown_cpu() {
-        let b = parse_stat(STAT_SIMPLE).unwrap();
+        let b = parse_stat(STAT_SIMPLE, 4096).unwrap();
         let pct = compute_cpu_pct(std::slice::from_ref(&b), &ProcBaselines::new(), 1.0, 100);
         assert!(pct.is_empty());
     }
 
     #[test]
     fn scanned_snapshot_contains_our_own_process() {
-        let snap = scan_processes();
+        let procs = scan_processes(page_size());
         let me = std::process::id();
-        let found = snap.processes.iter().find(|p| p.pid == me);
+        let found = procs.iter().find(|p| p.pid == me);
         assert!(found.is_some(), "own process must be visible in /proc");
         let me = found.unwrap();
         assert!(me.threads >= 1);
-        assert!(me.start_time > 0);
+        assert!(me.start_key > 0);
+        assert!(me.rss_bytes > 0);
     }
 
     #[test]

@@ -11,7 +11,7 @@
 
 use crate::model::GpuState;
 
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", target_os = "linux"))]
 mod imp {
     use std::collections::HashMap;
 
@@ -114,7 +114,7 @@ mod imp {
     }
 }
 
-#[cfg(not(feature = "gpu"))]
+#[cfg(not(all(feature = "gpu", target_os = "linux")))]
 mod imp {
     use super::*;
 
@@ -129,10 +129,14 @@ mod imp {
         }
 
         pub fn sample(&mut self) -> GpuState {
-            if self.enabled {
-                GpuState::Unavailable("built without the `gpu` feature".to_string())
+            if !self.enabled {
+                return GpuState::Disabled;
+            }
+            if cfg!(feature = "gpu") {
+                // The feature is on, but this target has no local NVML support.
+                GpuState::Unavailable("local GPU monitoring is only supported on Linux".to_string())
             } else {
-                GpuState::Disabled
+                GpuState::Unavailable("built without the `gpu` feature".to_string())
             }
         }
     }
@@ -158,7 +162,7 @@ mod tests {
         assert!(!GpuState::default().is_ready());
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", target_os = "linux"))]
     #[test]
     fn sampling_on_a_host_without_nvidia_is_graceful() {
         // On CI / WSL without an NVIDIA GPU this returns Unavailable; on a GPU

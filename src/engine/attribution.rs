@@ -14,11 +14,11 @@
 //!   their own session, or that are owned by other users are *not* attributed
 //!   and are reported as "unattributed".
 //! * PID reuse is handled upstream by matching process start times (see
-//!   [`crate::collector::procfs::compute_cpu_pct`]).
+//!   [`crate::collector::platform::compute_cpu_pct`]).
 
 use std::collections::{HashMap, HashSet};
 
-use crate::collector::procfs::ProcInfo;
+use crate::collector::platform::ProcInfo;
 
 /// Hard bound on parent-chain walking (guards against corrupt data / cycles).
 const MAX_DEPTH: u8 = 64;
@@ -167,17 +167,16 @@ pub fn attribute(
 mod tests {
     use super::*;
 
-    fn proc(pid: u32, ppid: u32, comm: &str) -> ProcInfo {
+    fn proc(pid: u32, ppid: u32, name: &str) -> ProcInfo {
         ProcInfo {
             pid,
             ppid,
-            comm: comm.to_string(),
+            name: name.to_string(),
             state: 'S',
-            utime: 0,
-            stime: 0,
+            cpu_ticks: 0,
             threads: 1,
-            start_time: 1000 + pid as u64,
-            rss_pages: 10,
+            start_key: 1000 + pid as u64,
+            rss_bytes: 10 * 4096,
         }
     }
 

@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::hint::black_box;
 use std::time::Instant;
 
-use muxito::collector::procfs::ProcInfo;
+use muxito::collector::platform::ProcInfo;
 use muxito::engine::activity::{apply_basic_activity, Thresholds};
 use muxito::engine::aggregation::{aggregate, build_metrics};
 use muxito::engine::attribution::attribute;
@@ -31,17 +31,16 @@ struct Fixture {
     gpu: GpuState,
 }
 
-fn proc_info(pid: u32, ppid: u32, comm: &str) -> ProcInfo {
+fn proc_info(pid: u32, ppid: u32, name: &str) -> ProcInfo {
     ProcInfo {
         pid,
         ppid,
-        comm: comm.to_string(),
+        name: name.to_string(),
         state: 'S',
-        utime: 0,
-        stime: 0,
+        cpu_ticks: 0,
         threads: 1 + (pid % 4),
-        start_time: 1_000 + pid as u64,
-        rss_pages: 100 + (pid as u64 % 500),
+        start_key: 1_000 + pid as u64,
+        rss_bytes: (100 + (pid as u64 % 500)) * PAGE_SIZE,
     }
 }
 
@@ -115,7 +114,7 @@ fn fixture(sessions: usize, panes_per_session: usize, procs_per_pane: usize) -> 
 /// One full engine cycle; returns a checksum so the optimiser cannot discard
 /// the work.
 fn cycle(fx: &Fixture) -> usize {
-    let metrics = build_metrics(&fx.procs, &fx.cpu, &fx.gpu, PAGE_SIZE);
+    let metrics = build_metrics(&fx.procs, &fx.cpu, &fx.gpu);
     let roots: Vec<(String, Option<u32>)> = fx
         .topology
         .panes

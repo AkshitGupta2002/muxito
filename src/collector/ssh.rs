@@ -30,7 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::collector::payload::{parse_payload, MAX_PAYLOAD_BYTES};
-use crate::collector::procfs::{self, CpuTimes, ProcBaselines};
+use crate::collector::platform::{self, CpuTimes, ProcBaselines};
 use crate::collector::Collector;
 use crate::engine::activity::{apply_basic_activity, Thresholds};
 use crate::engine::aggregation::{aggregate, build_metrics};
@@ -552,7 +552,6 @@ pub struct SshCollectorConfig {
 pub struct SshCollector {
     cfg: SshCollectorConfig,
     clk_tck: u64,
-    page_size: u64,
     topology: Option<Topology>,
     last_topology: Option<Instant>,
     last_gpu: Option<Instant>,
@@ -594,7 +593,6 @@ impl SshCollector {
         Self {
             cfg,
             clk_tck: 100,
-            page_size: 4096,
             topology: None,
             last_topology: None,
             last_gpu: None,
@@ -700,11 +698,6 @@ impl SshCollector {
                 self.clk_tck = c;
             }
         }
-        if let Some(p) = payload.page_size {
-            if p >= 1024 {
-                self.page_size = p;
-            }
-        }
         if !payload.hostname.is_empty() {
             self.host_label = payload.hostname.clone();
             self.host_info.hostname = payload.hostname.clone();
@@ -725,8 +718,8 @@ impl SshCollector {
         // Host metrics from successive CPU counter samples.
         let (cpu_pct, per_core) = match (&self.prev_cpu, &payload.cpu) {
             (Some(prev), Some(cur)) => (
-                procfs::cpu_usage_pct(prev, cur),
-                procfs::per_core_usage_pct(prev, cur),
+                platform::host_cpu_pct(prev, cur),
+                platform::per_core_usage_pct(prev, cur),
             ),
             _ => (None, Vec::new()),
         };
@@ -750,8 +743,9 @@ impl SshCollector {
             .map(|p| now.duration_since(p).as_secs_f64())
             .unwrap_or(0.0);
         let procs = &payload.procs;
-        let cpu_map = procfs::compute_cpu_pct(procs, &self.prev_procs, elapsed_secs, self.clk_tck);
-        self.prev_procs = procfs::make_baselines(procs);
+        let cpu_map =
+            platform::compute_cpu_pct(procs, &self.prev_procs, elapsed_secs, self.clk_tck);
+        self.prev_procs = platform::make_baselines(procs);
 
         if want_gpu {
             self.last_gpu = Some(now);
@@ -767,7 +761,7 @@ impl SshCollector {
                 ),
             };
         }
-        let metrics = build_metrics(procs, &cpu_map, &self.gpu_state, self.page_size);
+        let metrics = build_metrics(procs, &cpu_map, &self.gpu_state);
 
         // Attribution and aggregation with the shared engine.
         let roots: Vec<(String, Option<u32>)> =

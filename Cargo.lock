@@ -504,6 +504,7 @@ name = "muxito"
 version = "0.2.0"
 dependencies = [
  "clap",
+ "libc",
  "nvml-wrapper",
  "ratatui",
  "serde_json",

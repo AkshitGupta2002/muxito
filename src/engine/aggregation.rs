@@ -15,7 +15,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use crate::collector::procfs::ProcInfo;
+use crate::collector::platform::ProcInfo;
 use crate::engine::attribution::Attribution;
 use crate::model::{CombinedStats, GpuState, PaneStats, ProcStats, SessionStats, Topology};
 
@@ -41,7 +41,6 @@ pub fn build_metrics(
     procs: &[ProcInfo],
     cpu_pct: &HashMap<u32, f32>,
     gpu: &GpuState,
-    page_size: u64,
 ) -> HashMap<u32, ProcMetric> {
     let vram: HashMap<u32, u64> = match gpu {
         GpuState::Ready { processes, .. } => {
@@ -58,9 +57,9 @@ pub fn build_metrics(
                 ProcMetric {
                     pid: p.pid,
                     ppid: p.ppid,
-                    name: p.comm.clone(),
+                    name: p.name.clone(),
                     cpu_pct: cpu_pct.get(&p.pid).copied(),
-                    rss_bytes: p.rss_bytes(page_size),
+                    rss_bytes: p.rss_bytes,
                     threads: p.threads,
                     vram_bytes: if gpu_ready {
                         Some(vram.get(&p.pid).copied().unwrap_or(0))
@@ -295,17 +294,16 @@ mod tests {
     const PAGE: u64 = 4096;
     const GIB: u64 = 1024 * 1024 * 1024;
 
-    fn proc(pid: u32, ppid: u32, comm: &str, pages: u64, threads: u32) -> ProcInfo {
+    fn proc(pid: u32, ppid: u32, name: &str, pages: u64, threads: u32) -> ProcInfo {
         ProcInfo {
             pid,
             ppid,
-            comm: comm.to_string(),
+            name: name.to_string(),
             state: 'S',
-            utime: 0,
-            stime: 0,
+            cpu_ticks: 0,
             threads,
-            start_time: 1000 + pid as u64,
-            rss_pages: pages,
+            start_key: 1000 + pid as u64,
+            rss_bytes: pages * PAGE,
         }
     }
 
@@ -417,7 +415,7 @@ mod tests {
         let roots: Vec<(String, Option<u32>)> =
             topo.panes.iter().map(|p| (p.id.clone(), p.pid)).collect();
         let attr = attribute(&roots, &procs, &HashSet::new());
-        let metrics = build_metrics(&procs, &cpu, gpu, PAGE);
+        let metrics = build_metrics(&procs, &cpu, gpu);
         let mut agg = aggregate(&topo, &attr, &metrics, gpu, "local", "test-host");
         for p in &mut agg.panes {
             p.activity = Activity::Quiet;
@@ -521,7 +519,7 @@ mod tests {
     fn new_process_without_baseline_has_unknown_cpu() {
         let (_, procs, mut cpu, gpu) = fixture();
         cpu.remove(&201);
-        let metrics = build_metrics(&procs, &cpu, &gpu, PAGE);
+        let metrics = build_metrics(&procs, &cpu, &gpu);
         assert_eq!(metrics[&201].cpu_pct, None);
         assert_eq!(metrics[&200].cpu_pct, Some(20.0));
         // A GPU-attributed process without VRAM entry reports 0, not None.
@@ -561,7 +559,7 @@ mod tests {
         let attr = attribute(&roots, &procs, &HashSet::new());
         let empty_cpu = HashMap::new();
         let gpu = GpuState::Disabled;
-        let metrics = build_metrics(&procs, &empty_cpu, &gpu, PAGE);
+        let metrics = build_metrics(&procs, &empty_cpu, &gpu);
         let agg = aggregate(&topo, &attr, &metrics, &gpu, "local", "test-host");
         let p = &agg.panes[0];
         assert_eq!(p.process_count, MAX_PANE_PROCESSES + 21);
