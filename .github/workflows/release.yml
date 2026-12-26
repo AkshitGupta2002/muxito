@@ -1,8 +1,10 @@
 name: Release
 
-# Builds the Linux x86_64 archives for a version tag (for example v0.2.0),
-# attaches checksums and creates (or updates) the matching GitHub Release.
-# Nothing is published to crates.io or any other registry.
+# Builds the release archives for a version tag (for example v0.3.0) on the
+# platforms supported by the release: Linux x86_64 (glibc 2.35 baseline from
+# ubuntu-22.04), macOS arm64 (native) and x86_64 (cross-compiled on the arm64
+# runner), and Windows x86_64. Attaches SHA-256 checksums and creates (or
+# updates) the matching GitHub Release. Nothing is published to crates.io.
 on:
   push:
     tags: ["v*"]
@@ -16,29 +18,50 @@ env:
 
 jobs:
   build:
-    name: linux-x86_64${{ matrix.suffix }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - features: ""
-            suffix: ""
-          - features: "--no-default-features"
-            suffix: "-nogpu"
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+            args: ""
+            bin: target/release/muxito
+            kind: tar
+          - platform: linux-x86_64-nogpu
+            runner: ubuntu-22.04
+            args: "--no-default-features"
+            bin: target/release/muxito
+            kind: tar
+          - platform: macos-arm64
+            runner: macos-14
+            args: ""
+            bin: target/release/muxito
+            kind: tar
+          - platform: macos-x86_64
+            runner: macos-14
+            args: "--target x86_64-apple-darwin"
+            target: x86_64-apple-darwin
+            bin: target/x86_64-apple-darwin/release/muxito
+            kind: tar
+          - platform: windows-x86_64
+            runner: windows-latest
+            args: ""
+            bin: target/release/muxito.exe
+            kind: zip
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Add the cross-compilation target
+        if: matrix.target != ''
+        run: rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
 
       - name: Resolve version and check it against the tag
+        shell: bash
         run: |
           set -eu
-          arch=$(uname -m)
-          if [ "$arch" != "x86_64" ]; then
-            echo "this workflow builds linux-x86_64 archives, runner is $arch" >&2
-            exit 1
-          fi
           crate_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
           if [ -z "$crate_version" ]; then
             echo "could not read the package version from Cargo.toml" >&2
@@ -56,31 +79,34 @@ jobs:
           fi
 
       - name: Build
-        run: cargo build --locked --release ${{ matrix.features }}
+        shell: bash
+        run: cargo build --locked --release ${{ matrix.args }}
 
       - name: Verify the binary
+        shell: bash
         run: |
           set -eu
-          BIN=target/release/muxito
-          ls -l "$BIN"
-          test "$("$BIN" --version)" = "muxito ${VERSION#v}"
-          "$BIN" --help > /dev/null
+          ls -l "${{ matrix.bin }}"
+          test "$("${{ matrix.bin }}" --version)" = "muxito ${VERSION#v}"
+          "${{ matrix.bin }}" --help > /dev/null
 
-      - name: Package
+      - name: Package (tar.gz)
+        if: matrix.kind == 'tar'
+        shell: bash
         run: |
           set -eu
-          NAME="muxito-${VERSION}-linux-x86_64${{ matrix.suffix }}"
+          NAME="muxito-${VERSION}-${{ matrix.platform }}"
           mkdir -p "dist/$NAME"
-          cp target/release/muxito "dist/$NAME/muxito"
+          cp "${{ matrix.bin }}" "dist/$NAME/muxito"
           cp LICENSE README.md CHANGELOG.md "dist/$NAME/"
           {
             echo "muxito ${VERSION#v} - ${NAME}"
             echo
-            echo "Executable: muxito (Linux x86_64, built on ubuntu-latest, glibc 2.39 or newer)"
+            echo "Executable: muxito (${{ matrix.platform }})"
             echo
             echo "1. Verify the archive next to the .sha256 file:"
             echo
-            echo "     sha256sum -c ${NAME}.tar.gz.sha256"
+            echo "     sha256sum -c ${NAME}.tar.gz.sha256   (or: shasum -a 256 -c ...)"
             echo
             echo "2. Unpack it:"
             echo
@@ -100,10 +126,9 @@ jobs:
             echo "     muxito --version     # muxito ${VERSION#v}"
             echo "     muxito --help"
             echo
-            echo "Requirements: Linux with tmux for local monitoring, an OpenSSH client"
-            echo "for remote hosts, and an NVIDIA driver only if you want GPU metrics."
-            echo "If your system is older than the glibc of the build runner, build from"
-            echo "source instead (see the README)."
+            echo "Linux archives need glibc 2.35 or newer (built on ubuntu-22.04)."
+            echo "macOS archives need macOS 11 or newer; they are unsigned and not"
+            echo "notarised, so Gatekeeper may ask for confirmation on first launch."
             echo
             echo "Documentation: README.md, CHANGELOG.md; full manual in the repository"
             echo "under docs/user-manual.md. Licence: MIT (see LICENSE)."
@@ -112,12 +137,49 @@ jobs:
           (cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
           ls -l dist
 
+      - name: Package (zip)
+        if: matrix.kind == 'zip'
+        shell: pwsh
+        run: |
+          $name = "muxito-$env:VERSION-windows-x86_64"
+          $stage = "dist/$name"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item -LiteralPath "${{ matrix.bin }}" -Destination "$stage/muxito.exe"
+          Copy-Item -LiteralPath LICENSE -Destination $stage
+          Copy-Item -LiteralPath README.md -Destination $stage
+          Copy-Item -LiteralPath CHANGELOG.md -Destination $stage
+          @(
+            "muxito $($env:VERSION.TrimStart('v')) - $name"
+            ""
+            "Executable: muxito.exe (Windows x86_64)"
+            ""
+            "1. Verify the archive next to the .sha256 file: the first field of"
+            "   $name.zip.sha256 must equal (Get-FileHash $name.zip -Algorithm SHA256).Hash"
+            ""
+            "2. Unpack it:  Expand-Archive .\$name.zip -DestinationPath ."
+            ""
+            "3. Install muxito.exe for your user, or use the one-command installer:"
+            "     irm https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.ps1 | iex"
+            ""
+            "4. Check the installation:  muxito --version    # muxito $($env:VERSION.TrimStart('v'))"
+            ""
+            "Windows support is remote-only in 0.3.0: use muxito --host user@server ..."
+            "to monitor Linux hosts over SSH (an OpenSSH client is required)."
+            ""
+            "Documentation: README.md, CHANGELOG.md; Licence: MIT (see LICENSE)."
+          ) | Set-Content -LiteralPath "$stage/INSTALL.txt"
+          Compress-Archive -Path $stage -DestinationPath "dist/$name.zip" -Force
+          $hash = (Get-FileHash -LiteralPath "dist/$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Set-Content -LiteralPath "dist/$name.zip.sha256"
+          Get-ChildItem dist | Select-Object Name, Length
+
       - uses: actions/upload-artifact@v4
         with:
-          name: muxito-linux-x86_64${{ matrix.suffix }}
+          name: muxito-${{ matrix.platform }}
           path: |
             dist/*.tar.gz
-            dist/*.tar.gz.sha256
+            dist/*.zip
+            dist/*.sha256
           if-no-files-found: error
 
   release:
@@ -132,14 +194,14 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: muxito-linux-x86_64*
+          pattern: muxito-*
           path: dist
           merge-multiple: true
 
       - name: Collect checksums
         run: |
           set -eu
-          cat dist/*.tar.gz.sha256 > dist/SHA256SUMS
+          cat dist/*.sha256 > dist/SHA256SUMS
           cat dist/SHA256SUMS
           ls -l dist
 
