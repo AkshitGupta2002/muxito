@@ -113,12 +113,10 @@ impl std::fmt::Debug for PersistentTransport {
     }
 }
 
+/// Spawn `program` with exactly `args` and attach pipes for the protocol.
 fn spawn_session(program: &str, args: &[String]) -> Result<Session, String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
-        .arg("sh")
-        .arg("-c")
-        .arg(REMOTE_LOOP)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -154,8 +152,24 @@ fn spawn_session(program: &str, args: &[String]) -> Result<Session, String> {
 }
 
 impl PersistentTransport {
-    /// Start a session: the spawned command is `program <args> sh -c <loop>`.
+    /// Start an SSH session: the spawned command is
+    /// `program <args> sh -c <loop>`, i.e. the user's `ssh` with its options
+    /// and destination followed by the remote request loop.
     pub fn connect(program: &str, args: &[String], display: &str) -> Result<Self, String> {
+        let mut full: Vec<String> = Vec::with_capacity(args.len() + 3);
+        full.extend(args.iter().cloned());
+        full.push("sh".to_string());
+        full.push("-c".to_string());
+        full.push(REMOTE_LOOP.to_string());
+        Self::from_command(program, &full, display)
+    }
+
+    /// Start a session from an explicit command line (`program <args>`).
+    ///
+    /// The command must speak the request/response protocol on stdin/stdout.
+    /// This exists so the protocol can also be tested on Windows against a
+    /// native stand-in for the remote loop instead of a POSIX `sh`.
+    pub fn from_command(program: &str, args: &[String], display: &str) -> Result<Self, String> {
         let session = spawn_session(program, args)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(session)),
@@ -342,6 +356,122 @@ impl PersistentTransport {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A PowerShell script that speaks the same protocol as the remote loop,
+    /// so the transport's framing, validation and lifecycle are exercised
+    /// natively on Windows without a POSIX shell or a remote host.
+    const STUB: &str = r#"
+$ErrorActionPreference = 'Stop'
+$in = [Console]::In
+$out = [Console]::Out
+while ($true) {
+    $req = $in.ReadLine()
+    if ($null -eq $req) { break }
+    if ($req -eq 'ping') {
+        $out.WriteLine('PONG'); $out.Flush()
+    } elseif ($req -eq 'run' -or $req.StartsWith('run ')) {
+        while ($true) {
+            $line = $in.ReadLine()
+            if ($null -eq $line -or $line -eq '__MUXITO_SCRIPT_END__') { break }
+        }
+        $out.WriteLine('#host stubhost')
+        $out.WriteLine('#end')
+        $out.Flush()
+    } elseif ($req.StartsWith('cap ')) {
+        $out.WriteLine('D hello from the stub')
+        $out.WriteLine('E')
+        $out.Flush()
+    } elseif ($req -eq 'quit') {
+        break
+    }
+}
+"#;
+
+    fn stub_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "muxito-persist-{tag}-{}-{}",
+            std::process::id(),
+            crate::model::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stub.ps1");
+        std::fs::write(&path, STUB).unwrap();
+        path
+    }
+
+    fn connect_stub(tag: &str) -> (PersistentTransport, PathBuf) {
+        let path = stub_path(tag);
+        let args = vec![
+            "-NoProfile".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-File".to_string(),
+            path.to_string_lossy().to_string(),
+        ];
+        let t = PersistentTransport::from_command("powershell.exe", &args, "stub")
+            .expect("spawn the PowerShell stub");
+        (t, path)
+    }
+
+    #[test]
+    fn ping_run_capture_and_close_on_windows() {
+        let (t, path) = connect_stub("run");
+        t.ping(Duration::from_secs(20)).expect("ping");
+
+        let payload = t
+            .run_script(&["+topo"], "#stub", Duration::from_secs(20), 64 * 1024)
+            .expect("run");
+        assert!(payload.contains("#host stubhost"), "{payload}");
+        assert!(payload.trim_end().ends_with("#end"), "{payload}");
+
+        let capture = t
+            .capture("%3", 5, Duration::from_secs(20))
+            .expect("capture");
+        assert_eq!(capture, "hello from the stub\n");
+
+        t.close();
+        assert!(
+            t.ping(Duration::from_secs(3)).is_err(),
+            "closed session must fail"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn flags_are_validated_before_they_reach_the_remote_side_on_windows() {
+        let (t, path) = connect_stub("validate");
+        let err = t
+            .run_script(&["+topo; calc.exe"], "true", Duration::from_secs(5), 4096)
+            .unwrap_err();
+        assert!(err.contains("refusing unknown remote flag"), "{err}");
+        t.close();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_missing_reply_times_out_and_breaks_the_session_on_windows() {
+        let (t, path) = connect_stub("timeout");
+        t.ping(Duration::from_secs(20)).expect("ping");
+        let err = t
+            .request(
+                &["unknown-request".to_string()],
+                "PONG",
+                Duration::from_millis(500),
+                4096,
+            )
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        let err = t.ping(Duration::from_secs(3)).unwrap_err();
+        assert!(err.contains("restart muxito"), "{err}");
+        t.close();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
 

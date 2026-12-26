@@ -1,9 +1,22 @@
 name: CI
 
+# Runs on main, develop, feature, release, maintenance and hotfix branches.
+# Publishing a GitHub Release happens only in release.yml, which is restricted
+# to version tags (v*).
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - develop
+      - 'feature/**'
+      - 'release/**'
+      - 'maintenance/**'
+      - 'hotfix/**'
   pull_request:
+    branches:
+      - main
+      - develop
+      - 'release/**'
   workflow_dispatch:
 
 permissions:
@@ -63,27 +76,47 @@ jobs:
         run: sh tests/install_test.sh
 
   build-release:
-    name: release build (Linux x86_64)
+    name: Linux x86_64 release-candidate binaries
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo build --locked --release
+      - name: Build (default features)
         run: cargo build --locked --release
       - name: Binary info
         run: |
           ls -l target/release/muxito
           target/release/muxito --version
           file target/release/muxito || true
+      - name: Package the Linux release-candidate binary
+        run: |
+          set -eu
+          expected=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+          test "$(target/release/muxito --version)" = "muxito $expected"
+          mkdir -p dist
+          cp target/release/muxito dist/muxito-linux-x86_64
+          (cd dist && sha256sum muxito-linux-x86_64 > muxito-linux-x86_64.sha256)
+          cat dist/muxito-linux-x86_64.sha256
+      - name: Build and package the Linux no-GPU binary
+        run: |
+          set -eu
+          expected=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+          cargo build --locked --release --no-default-features
+          mkdir -p dist
+          cp target/release/muxito dist/muxito-linux-x86_64-nogpu
+          test "$(./dist/muxito-linux-x86_64-nogpu --version)" = "muxito $expected"
+          (cd dist && sha256sum muxito-linux-x86_64-nogpu > muxito-linux-x86_64-nogpu.sha256)
+          cat dist/muxito-linux-x86_64-nogpu.sha256
+          ls -l dist
       - uses: actions/upload-artifact@v4
         with:
           name: muxito-linux-x86_64
-          path: target/release/muxito
+          path: dist/*
           if-no-files-found: error
 
   macos:
-    name: macOS (Apple Silicon, native)
+    name: macOS (Apple Silicon native, Intel build)
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
@@ -94,26 +127,44 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Report the runner architecture
         run: uname -m
-      # tmux is only needed by the integration tests; they skip themselves when
-      # it is missing, so a failed install does not fail the job.
+      # tmux is required: the collector and tmux integration tests skip
+      # themselves when it is missing, so a failed install must fail the job.
       - name: Install tmux
-        run: brew install tmux || true
+        run: |
+          brew install tmux
+          tmux -V
       - name: Clippy (Apple Silicon)
         run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Tests (Apple Silicon, native)
+      - name: Tests (Apple Silicon, native collector + tmux integration)
         run: cargo test --locked
       - name: Tests (Apple Silicon, no-gpu build)
         run: cargo test --locked --no-default-features
-      - name: Installer tests
-        run: sh tests/install_test.sh
       - name: Release build (Apple Silicon)
         run: cargo build --locked --release
-      - name: Compile check for Intel macOS
+      - name: Installer tests (macOS, Apple Silicon binary)
+        run: sh tests/install_test.sh
+      - name: Release build (Intel, cross-compiled)
+        run: cargo build --locked --release --target x86_64-apple-darwin
+      - name: Compile check for Intel (including tests)
         run: cargo check --locked --all-targets --target x86_64-apple-darwin
+      - name: Package the macOS release-candidate binaries
+        run: |
+          set -eu
+          expected=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+          mkdir -p dist
+          cp target/release/muxito dist/muxito-macos-arm64
+          cp target/x86_64-apple-darwin/release/muxito dist/muxito-macos-x86_64
+          test "$(./dist/muxito-macos-arm64 --version)" = "muxito $expected"
+          file dist/muxito-macos-arm64
+          file dist/muxito-macos-x86_64
+          (cd dist && shasum -a 256 muxito-macos-arm64 > muxito-macos-arm64.sha256)
+          (cd dist && shasum -a 256 muxito-macos-x86_64 > muxito-macos-x86_64.sha256)
+          cat dist/muxito-macos-arm64.sha256 dist/muxito-macos-x86_64.sha256
+          ls -l dist
       - uses: actions/upload-artifact@v4
         with:
-          name: muxito-macos-arm64
-          path: target/release/muxito
+          name: muxito-macos
+          path: dist/*
           if-no-files-found: error
 
   windows:
@@ -128,9 +179,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       # Windows support in 0.3.0 is remote-only: the Unix-only local collector
-      # and OpenSSH-multiplexing tests are compiled out, the shared engine, CLI,
-      # app and persistent-transport code is exercised.
-      - name: Tests
+      # and OpenSSH-multiplexing tests are compiled out; the shared engine,
+      # CLI, app and the persistent SSH transport (with Windows-native tests
+      # against a PowerShell stand-in for the remote loop) run here.
+      - name: Tests (engine, CLI, persistent SSH transport)
         run: cargo test --locked
       - name: Release build
         run: cargo build --locked --release
@@ -147,8 +199,20 @@ jobs:
       - name: PowerShell installer tests (local archive mode, no network)
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/install_ps1_test.ps1
+      - name: Package the Windows release-candidate binary
+        shell: powershell
+        run: |
+          $expected = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"$').Matches[0].Groups[1].Value
+          $reported = (& target/release/muxito.exe --version | Out-String).Trim()
+          if ($reported -ne "muxito $expected") { Write-Host "unexpected version: $reported"; exit 1 }
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item -LiteralPath target/release/muxito.exe -Destination dist/muxito-windows-x86_64.exe
+          $hash = (Get-FileHash -LiteralPath dist/muxito-windows-x86_64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  muxito-windows-x86_64.exe" | Set-Content -LiteralPath dist/muxito-windows-x86_64.exe.sha256
+          Get-Content dist/muxito-windows-x86_64.exe.sha256
+          Get-ChildItem dist | Select-Object Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: muxito-windows-x86_64
-          path: target/release/muxito.exe
+          path: dist/*
           if-no-files-found: error
