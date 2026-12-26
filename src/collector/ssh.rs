@@ -23,11 +23,22 @@
 //!   host (`Snapshot` keeps the last good data and records the error).
 
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(not(unix))]
+use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(not(unix))]
+use crate::collector::ssh_persistent::PersistentTransport;
 
 use crate::collector::payload::{parse_payload, MAX_PAYLOAD_BYTES};
 use crate::collector::platform::{self, CpuTimes, ProcBaselines};
@@ -49,6 +60,7 @@ pub fn ssh_program() -> String {
         .unwrap_or_else(|| "ssh".to_string())
 }
 
+#[cfg(unix)]
 fn fnv1a(text: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in text.as_bytes() {
@@ -58,16 +70,19 @@ fn fnv1a(text: &str) -> u64 {
     h
 }
 
+#[cfg(unix)]
 extern "C" {
     fn getuid() -> u32;
 }
 
+#[cfg(unix)]
 fn current_uid() -> u32 {
     // SAFETY: getuid is a pure libc query with no pointer arguments.
     unsafe { getuid() }
 }
 
 /// Directory holding muxito's own SSH control sockets (private, 0700).
+#[cfg(unix)]
 pub fn control_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         if !dir.is_empty() {
@@ -77,6 +92,7 @@ pub fn control_dir() -> PathBuf {
     std::env::temp_dir().join(format!("muxito-{}", current_uid()))
 }
 
+#[cfg(unix)]
 fn ensure_control_dir() -> std::io::Result<PathBuf> {
     let dir = control_dir();
     if !dir.exists() {
@@ -90,9 +106,14 @@ fn ensure_control_dir() -> std::io::Result<PathBuf> {
 
 /// Remove muxito's control-socket directory if it is empty. Only muxito's
 /// own directory is touched.
+#[cfg(unix)]
 pub fn cleanup_control_dir() {
     let _ = std::fs::remove_dir(control_dir());
 }
+
+/// Platforms without OpenSSH multiplexing keep no control sockets.
+#[cfg(not(unix))]
+pub fn cleanup_control_dir() {}
 
 /// The ephemeral remote collector script.
 ///
@@ -221,19 +242,38 @@ pub struct SshTarget {
     pub tag: String,
     /// Human readable form: `user@host[:port]`.
     pub display: String,
+    /// Control socket of the multiplexing master (OpenSSH on Unix).
+    #[cfg(unix)]
     pub control_path: PathBuf,
+    /// Persistent authenticated session (platforms without OpenSSH
+    /// multiplexing, i.e. native Windows).
+    #[cfg(not(unix))]
+    session: Arc<Mutex<Option<PersistentTransport>>>,
 }
 
 impl SshTarget {
     pub fn new(destination: String, port: Option<u16>, tag: String, display: String) -> Self {
-        let dir = ensure_control_dir().unwrap_or_else(|_| std::env::temp_dir());
-        let control_path = dir.join(format!("c-{:016x}", fnv1a(&display)));
-        Self {
-            destination,
-            port,
-            tag,
-            display,
-            control_path,
+        #[cfg(unix)]
+        {
+            let dir = ensure_control_dir().unwrap_or_else(|_| std::env::temp_dir());
+            let control_path = dir.join(format!("c-{:016x}", fnv1a(&display)));
+            Self {
+                destination,
+                port,
+                tag,
+                display,
+                control_path,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                destination,
+                port,
+                tag,
+                display,
+                session: Arc::new(Mutex::new(None)),
+            }
         }
     }
 
@@ -246,6 +286,7 @@ impl SshTarget {
 
     /// Arguments for worker calls (metrics cycle, pane previews): non
     /// interactive (`BatchMode=yes`) and multiplexed through the master.
+    #[cfg(unix)]
     fn worker_args(&self) -> Vec<String> {
         let mut a = vec![
             "-T".to_string(),
@@ -265,6 +306,7 @@ impl SshTarget {
     }
 
     /// True (exit 0) when a usable multiplexing master already exists.
+    #[cfg(unix)]
     fn master_alive(&self) -> bool {
         Command::new(ssh_program())
             .arg("-S")
@@ -288,6 +330,7 @@ impl SshTarget {
     /// passphrase or host-key confirmation if needed (muxito never sees or
     /// stores the secret). Subsequent worker calls reuse the authenticated
     /// connection via `control_path` without prompting.
+    #[cfg(unix)]
     pub fn ensure_master(&self) -> Result<(), String> {
         if self.master_alive() {
             return Ok(());
@@ -320,6 +363,7 @@ impl SshTarget {
     }
 
     /// Close the multiplexing master connection owned by muxito (if any).
+    #[cfg(unix)]
     pub fn close_master(&self) {
         let _ = Command::new(ssh_program())
             .arg("-S")
@@ -336,6 +380,7 @@ impl SshTarget {
 
     /// Run one batched metrics cycle: stream [`REMOTE_SCRIPT`] over stdin to
     /// the remote shell and return the raw payload.
+    #[cfg(unix)]
     pub fn run_cycle(&self, flags: &[&str], timeout: Duration) -> Result<String, String> {
         let mut cmd = Command::new(ssh_program());
         cmd.args(self.worker_args())
@@ -365,6 +410,7 @@ impl SshTarget {
     }
 
     /// Capture a pane preview over the multiplexed connection (read-only).
+    #[cfg(unix)]
     pub fn capture_pane(&self, pane_id: &str, scrollback: usize) -> Result<String, String> {
         let raw = display_id(pane_id);
         if !valid_pane_id(raw) {
@@ -399,6 +445,7 @@ impl SshTarget {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    #[cfg(unix)]
     fn ssh_error(&self, stderr: &[u8], code: i32) -> String {
         let text = String::from_utf8_lossy(stderr);
         let line = text
@@ -418,6 +465,88 @@ impl SshTarget {
     }
 }
 
+#[cfg(not(unix))]
+impl SshTarget {
+    /// Options for the persistent session: `-T` (no pseudo-terminal) and
+    /// server-alive probes; no `BatchMode` here because the first connection
+    /// may need an interactive password/passphrase/host-key prompt, and no
+    /// `ControlMaster`/`ControlPath` because native Windows OpenSSH has no
+    /// multiplexing.
+    fn session_args(&self) -> Vec<String> {
+        let mut a = vec![
+            "-T".to_string(),
+            "-o".to_string(),
+            "ServerAliveInterval=30".to_string(),
+            "-o".to_string(),
+            "ServerAliveCountMax=3".to_string(),
+            "-o".to_string(),
+            "ConnectTimeout=10".to_string(),
+        ];
+        a.extend(Self::port_args(self.port));
+        a
+    }
+
+    fn transport(&self) -> Result<PersistentTransport, String> {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clone().ok_or_else(|| {
+            format!(
+                "no ssh session to {} yet; establish it with ensure_master first",
+                self.display
+            )
+        })
+    }
+
+    /// Establish the persistent authenticated session for this target.
+    ///
+    /// Called on the user's terminal before the dashboard enters raw mode, so
+    /// OpenSSH can prompt interactively if needed. That one session is reused
+    /// for every sampling cycle and pane preview.
+    pub fn ensure_master(&self) -> Result<(), String> {
+        {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_ref() {
+                if existing.ping(Duration::from_secs(30)).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let args = self.session_args();
+        let transport = PersistentTransport::connect(&ssh_program(), &args, &self.display)?;
+        // The first exchange may wait for an interactive password prompt.
+        transport
+            .ping(Duration::from_secs(120))
+            .map_err(|e| format!("ssh connection to {} failed: {e}", self.display))?;
+        let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(transport);
+        Ok(())
+    }
+
+    /// Close the session owned by muxito (if any).
+    pub fn close_master(&self) {
+        let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = guard.take() {
+            t.close();
+        }
+    }
+
+    /// Run one batched metrics cycle over the persistent session.
+    pub fn run_cycle(&self, flags: &[&str], timeout: Duration) -> Result<String, String> {
+        let transport = self.transport()?;
+        transport.run_script(flags, REMOTE_SCRIPT, timeout, MAX_PAYLOAD_BYTES)
+    }
+
+    /// Capture a pane preview over the persistent session (read-only).
+    pub fn capture_pane(&self, pane_id: &str, scrollback: usize) -> Result<String, String> {
+        let raw = display_id(pane_id);
+        if !valid_pane_id(raw) {
+            return Err(format!("refusing invalid pane id '{raw}'"));
+        }
+        let scrollback = scrollback.min(crate::collector::tmux::MAX_SCROLLBACK);
+        let transport = self.transport()?;
+        transport.capture(raw, scrollback, Duration::from_secs(5))
+    }
+}
+
 /// Pane ids are always `%<digits>`; anything else is refused before it can be
 /// passed to a remote command.
 pub fn valid_pane_id(id: &str) -> bool {
@@ -429,6 +558,7 @@ pub fn valid_pane_id(id: &str) -> bool {
 }
 
 /// Result of running a bounded child process.
+#[cfg(unix)]
 struct CmdOutput {
     success: bool,
     code: i32,
@@ -437,6 +567,7 @@ struct CmdOutput {
     stdout_truncated: bool,
 }
 
+#[cfg(unix)]
 fn read_capped<R: Read>(mut r: R, cap: usize) -> (Vec<u8>, bool) {
     let mut buf = [0u8; 8192];
     let mut out: Vec<u8> = Vec::new();
@@ -463,6 +594,7 @@ fn read_capped<R: Read>(mut r: R, cap: usize) -> (Vec<u8>, bool) {
 
 /// Spawn `cmd`, optionally feed `stdin_data`, and collect stdout/stderr with
 /// hard size caps and a wall-clock timeout. On timeout the child is killed.
+#[cfg(unix)]
 fn run_with_timeout(
     mut cmd: Command,
     stdin_data: Option<&[u8]>,
@@ -928,6 +1060,7 @@ mod tests {
         assert_eq!(display_id("%7"), "%7");
     }
 
+    #[cfg(unix)]
     #[test]
     fn target_arguments_are_safe_and_multiplexed() {
         let t = SshTarget::new(

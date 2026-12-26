@@ -1,0 +1,474 @@
+//! Persistent single-connection SSH transport.
+//!
+//! OpenSSH connection multiplexing (`ControlMaster`/`ControlPath`) is a POSIX
+//! feature; the native Windows OpenSSH client does not provide it. This module
+//! keeps one authenticated `ssh` process per remote host alive instead and
+//! exchanges small line-oriented requests with it over stdin/stdout:
+//!
+//! ```text
+//! client -> remote loop            remote loop -> client
+//! run +topo +gpu                   <collector payload lines ... #end>
+//! <collector script lines>
+//! __MUXITO_SCRIPT_END__
+//!
+//! cap %3 200                       D <captured line>
+//!                                  D <captured line>
+//!                                  E
+//! ping                             PONG
+//! quit                             (remote loop exits)
+//! ```
+//!
+//! Properties that matter:
+//!
+//! * The remote side is a fixed POSIX `sh` loop with `set -f`; it never
+//!   evaluates client text. The only variable input is the flag list of a
+//!   `run` request (validated here: `+topo` / `+gpu`) and the pane id and line
+//!   count of a `cap` request (validated by the caller with
+//!   [`super::ssh::valid_pane_id`] and plain digits).
+//! * The collector script is *not* interpolated into the remote command line:
+//!   it is sent after the `run` request and ends with a sentinel line, so no
+//!   quoting rules apply to it.
+//! * Responses are framed by terminators (`#end` from the collector script,
+//!   `E` after `D `-prefixed captured lines, `PONG`) and bounded in bytes and
+//!   lines. A timeout or an unexpected line marks the session broken and the
+//!   child is killed; later requests fail fast instead of hanging.
+//! * The transport is used on Windows (where multiplexing is unavailable) and
+//!   is covered by unit tests on Unix against a local `sh` stand-in for `ssh`.
+//!
+//! Authentication happens once, when the session is created (before the
+//! dashboard enters raw mode), so OpenSSH can prompt for a password, a key
+//! passphrase or a host key. Reconnecting after the session died would need
+//! another prompt; the host stays failed with a clear message instead.
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Remote loop run by `ssh <target> sh -c <loop>`.
+const REMOTE_LOOP: &str = r#"set -f
+while IFS= read -r req; do
+  case "$req" in
+    "run "*)
+      body=""
+      while IFS= read -r line; do
+        if [ "$line" = "__MUXITO_SCRIPT_END__" ]; then break; fi
+        body="$body$line
+"
+      done
+      printf '%s' "$body" | sh -s -- ${req#run }
+      ;;
+    "cap "*)
+      set -- $req
+      pane=$2
+      lines=$3
+      if [ "$lines" -gt 0 ] 2>/dev/null; then
+        tmux capture-pane -p -J -t "$pane" -S "-$lines" 2>/dev/null | sed 's/^/D /'
+      else
+        tmux capture-pane -p -J -t "$pane" 2>/dev/null | sed 's/^/D /'
+      fi
+      printf 'E\n'
+      ;;
+    ping)
+      printf 'PONG\n'
+      ;;
+    quit)
+      exit 0
+      ;;
+  esac
+done
+"#;
+
+/// Sentinel line that ends the streamed collector script.
+const SCRIPT_END: &str = "__MUXITO_SCRIPT_END__";
+/// Line that ends a collector payload (printed by the remote script itself).
+const PAYLOAD_END: &str = "#end";
+/// Line that ends a captured pane (see the remote loop).
+const CAPTURE_END: &str = "E";
+/// Reply to a `ping` request.
+const PONG: &str = "PONG";
+/// Upper bound on lines accepted for one response (guards memory).
+const MAX_LINES: usize = 200_000;
+
+struct Session {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    rx: Option<Receiver<String>>,
+    broken: Option<String>,
+}
+
+/// Handle to one persistent SSH session. Cheap to clone; requests are
+/// serialised by an internal mutex.
+#[derive(Clone)]
+pub struct PersistentTransport {
+    inner: Arc<Mutex<Session>>,
+    display: String,
+}
+
+impl std::fmt::Debug for PersistentTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PersistentTransport({})", self.display)
+    }
+}
+
+fn spawn_session(program: &str, args: &[String]) -> Result<Session, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .arg("sh")
+        .arg("-c")
+        .arg(REMOTE_LOOP)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run {program}: {e}"))?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let (tx, rx) = mpsc::channel();
+    if let Some(out) = stdout {
+        // One reader thread per session: requests are answered strictly in
+        // order, so lines are routed to whichever request is waiting.
+        thread::spawn(move || {
+            let reader = BufReader::new(out);
+            for line in reader.lines() {
+                match line {
+                    Ok(l) => {
+                        if tx.send(l).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    Ok(Session {
+        child: Some(child),
+        stdin,
+        rx: Some(rx),
+        broken: None,
+    })
+}
+
+impl PersistentTransport {
+    /// Start a session: the spawned command is `program <args> sh -c <loop>`.
+    pub fn connect(program: &str, args: &[String], display: &str) -> Result<Self, String> {
+        let session = spawn_session(program, args)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(session)),
+            display: display.to_string(),
+        })
+    }
+
+    /// Send a `ping` and wait for `PONG`.
+    pub fn ping(&self, timeout: Duration) -> Result<(), String> {
+        self.request(&["ping".to_string()], PONG, timeout, 1024)?;
+        Ok(())
+    }
+
+    /// Run the collector script with `flags` (`+topo`, `+gpu`) and return the
+    /// payload text (everything up to and including the `#end` line).
+    pub fn run_script(
+        &self,
+        flags: &[&str],
+        script: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<String, String> {
+        for flag in flags {
+            if !matches!(*flag, "+topo" | "+gpu") {
+                return Err(format!("refusing unknown remote flag '{flag}'"));
+            }
+        }
+        let mut request: Vec<String> = Vec::with_capacity(4);
+        // The trailing space matters: it keeps the request in the "run " form
+        // even when no flags are given, and `${req#run }` then expands to nothing.
+        request.push(format!("run {}", flags.join(" ")));
+        for line in script.lines() {
+            if line == SCRIPT_END {
+                return Err("collector script contains the protocol sentinel".to_string());
+            }
+            request.push(line.to_string());
+        }
+        request.push(SCRIPT_END.to_string());
+        let lines = self.request(&request, PAYLOAD_END, timeout, max_bytes)?;
+        let mut out = lines.join("\n");
+        out.push('\n');
+        Ok(out)
+    }
+
+    /// Capture a pane over the session: `D `-prefixed lines until `E`.
+    pub fn capture(
+        &self,
+        pane_id: &str,
+        scrollback: usize,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let request = vec![format!("cap {pane_id} {scrollback}")];
+        let lines = self.request(&request, CAPTURE_END, timeout, 2 * 1024 * 1024)?;
+        let mut out = String::new();
+        for line in &lines {
+            if line == CAPTURE_END {
+                break;
+            }
+            let Some(text) = line.strip_prefix("D ") else {
+                return Err(format!(
+                    "unexpected line in a remote capture reply from {}",
+                    self.display
+                ));
+            };
+            out.push_str(text);
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    /// Ask the remote loop to exit and reap the child. Safe to call twice.
+    pub fn close(&self) {
+        let mut session = self.lock();
+        if let Some(mut stdin) = session.stdin.take() {
+            let _ = stdin.write_all(b"quit\n");
+            let _ = stdin.flush();
+            // Dropping stdin closes the pipe, so the remote loop also exits.
+        }
+        if let Some(mut child) = session.child.take() {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+        session.rx = None;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Session> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn mark_broken(&self, session: &mut Session, message: &str) -> String {
+        if session.broken.is_none() {
+            session.broken = Some(message.to_string());
+            if let Some(mut child) = session.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        session
+            .broken
+            .clone()
+            .unwrap_or_else(|| message.to_string())
+    }
+}
+
+impl PersistentTransport {
+    /// Send `request` lines and collect response lines up to `term`.
+    fn request(
+        &self,
+        request: &[String],
+        term: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<Vec<String>, String> {
+        let mut session = self.lock();
+        if let Some(err) = &session.broken {
+            return Err(format!("{err} (restart muxito to reconnect)"));
+        }
+        {
+            let Some(stdin) = session.stdin.as_mut() else {
+                return Err(format!("ssh session to {} is not connected", self.display));
+            };
+            let mut write_failed = false;
+            for line in request {
+                if writeln!(stdin, "{line}").is_err() {
+                    write_failed = true;
+                    break;
+                }
+            }
+            if !write_failed && stdin.flush().is_err() {
+                write_failed = true;
+            }
+            if write_failed {
+                return Err(self.mark_broken(&mut session, "ssh connection lost"));
+            }
+        }
+        let deadline = Instant::now() + timeout;
+        let mut out: Vec<String> = Vec::new();
+        let mut bytes = 0usize;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let msg = format!(
+                    "ssh request to {} timed out after {:.1}s",
+                    self.display,
+                    timeout.as_secs_f32()
+                );
+                return Err(self.mark_broken(&mut session, &msg));
+            }
+            let received = match session.rx.as_ref() {
+                Some(rx) => rx.recv_timeout(remaining),
+                None => {
+                    return Err(self.mark_broken(&mut session, "ssh connection lost"));
+                }
+            };
+            match received {
+                Ok(line) => {
+                    bytes += line.len() + 1;
+                    out.push(line.clone());
+                    if line == term {
+                        return Ok(out);
+                    }
+                    if out.len() > MAX_LINES || bytes > max_bytes {
+                        let msg =
+                            format!("remote reply from {} exceeded the size limit", self.display);
+                        return Err(self.mark_broken(&mut session, &msg));
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    let msg = format!("ssh connection to {} closed", self.display);
+                    return Err(self.mark_broken(&mut session, &msg));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// A stand-in for `ssh`: drops connection options and the destination and
+    /// runs the remote command locally (`sh -c <loop>`).
+    fn fake_ssh(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("ssh-standin");
+        let script = "#!/bin/sh\n\
+            while [ $# -gt 0 ]; do\n\
+              case \"$1\" in\n\
+                -o|-p|-S) shift 2 ;;\n\
+                -*) shift ;;\n\
+                *) shift; break ;;\n\
+              esac\n\
+            done\n\
+            exec \"$@\"\n";
+        std::fs::write(&path, script).expect("write stand-in");
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "muxito-persist-{tag}-{}-{}",
+            std::process::id(),
+            crate::model::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn ping_run_and_close_over_one_session() {
+        let dir = temp_dir("run");
+        let program = fake_ssh(&dir);
+        let args = vec![
+            "-o".to_string(),
+            "BatchMode=yes".to_string(),
+            "user@host".to_string(),
+        ];
+        let t = PersistentTransport::connect(program.to_str().unwrap(), &args, "user@host")
+            .expect("connect");
+        t.ping(Duration::from_secs(10)).expect("ping");
+
+        // A tiny script with the same framing as the real collector script.
+        let script = "printf '#muxito-payload 1\\n#host testhost\\n#end\\n'";
+        let payload = t
+            .run_script(&["+topo"], script, Duration::from_secs(10), 64 * 1024)
+            .expect("run");
+        assert!(payload.contains("#host testhost"), "{payload}");
+        assert!(payload.trim_end().ends_with("#end"), "{payload}");
+
+        // A second request on the same session must work as well.
+        let payload = t
+            .run_script(&[], script, Duration::from_secs(10), 64 * 1024)
+            .expect("second run");
+        assert!(payload.contains("#muxito-payload 1"));
+
+        t.close();
+        assert!(
+            t.ping(Duration::from_secs(2)).is_err(),
+            "closed session must fail"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flags_are_validated_before_they_reach_the_remote_shell() {
+        let dir = temp_dir("validate");
+        let program = fake_ssh(&dir);
+        let args = vec!["user@host".to_string()];
+        let t =
+            PersistentTransport::connect(program.to_str().unwrap(), &args, "user@host").unwrap();
+        let err = t
+            .run_script(&["+topo; rm -rf /"], "true", Duration::from_secs(5), 4096)
+            .unwrap_err();
+        assert!(err.contains("refusing unknown remote flag"), "{err}");
+        t.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_reply_times_out_and_breaks_the_session() {
+        let dir = temp_dir("timeout");
+        let program = fake_ssh(&dir);
+        let args = vec!["user@host".to_string()];
+        let t =
+            PersistentTransport::connect(program.to_str().unwrap(), &args, "user@host").unwrap();
+        t.ping(Duration::from_secs(10)).expect("ping");
+        // Unknown request: the remote loop ignores it, so no reply ever comes.
+        let err = t
+            .request(
+                &["unknown-request".to_string()],
+                "PONG",
+                Duration::from_millis(300),
+                4096,
+            )
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        let err = t.ping(Duration::from_secs(2)).unwrap_err();
+        assert!(err.contains("restart muxito"), "{err}");
+        t.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_framing_is_empty_without_a_remote_tmux() {
+        let dir = temp_dir("capture");
+        let program = fake_ssh(&dir);
+        let args = vec!["user@host".to_string()];
+        let t =
+            PersistentTransport::connect(program.to_str().unwrap(), &args, "user@host").unwrap();
+        // No tmux in this test environment: `capture-pane` prints nothing, so
+        // the reply is just the terminator and the capture is empty.
+        let out = t
+            .capture("%5", 10, Duration::from_secs(10))
+            .expect("capture");
+        assert_eq!(out, "");
+        t.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

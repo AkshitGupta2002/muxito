@@ -19,6 +19,7 @@ pub mod local;
 pub mod payload;
 pub mod platform;
 pub mod ssh;
+pub mod ssh_persistent;
 pub mod tmux;
 
 use crate::model::Snapshot;
