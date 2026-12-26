@@ -1,8 +1,8 @@
 //! Collectors produce standardized [`Snapshot`]s for the engine and UI.
 //!
 //! * [`local`] monitors the local machine through the platform backend
-//!   (`linux`), which normalizes `/proc` data into
-//!   [`platform`] records.
+//!   (`linux` reads `/proc`, `macos` reads libproc/sysctl), which
+//!   normalizes both into [`platform`] records.
 //! * [`ssh`] monitors remote Linux hosts through the user's OpenSSH client and
 //!   reuses the same engine (`payload` parses the remote `/proc`-style data).
 //! * Windows has no local backend in 0.3.0; `platform::LOCAL_SUPPORTED` is
@@ -16,6 +16,8 @@ pub mod gpu;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod local;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod payload;
 pub mod platform;
 pub mod ssh;

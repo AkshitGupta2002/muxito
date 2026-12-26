@@ -253,10 +253,7 @@ fn list_pids() -> Vec<u32> {
 
 /// One shared snapshot of the process table.
 pub fn scan_processes() -> Vec<ProcInfo> {
-    let mut processes: Vec<ProcInfo> = list_pids()
-        .into_iter()
-        .filter_map(read_process)
-        .collect();
+    let mut processes: Vec<ProcInfo> = list_pids().into_iter().filter_map(read_process).collect();
     processes.sort_by_key(|p| p.pid);
     processes
 }
@@ -314,26 +311,39 @@ pub fn cpu_times() -> Option<CpuTimes> {
     })
 }
 
-/// `sysctlbyname` for a `u64` value (`hw.memsize`, `vm.page_*`).
+/// Decode an integer sysctl value from the bytes `sysctlbyname` copied and the
+/// size it reported: 8-byte quads (`hw.memsize`) and 4-byte (unsigned) ints
+/// (`hw.pagesize`, `vm.page_free_count`, `vm.page_inactive_count`,
+/// `vm.page_speculative_count`) both occur, so accepting only 8 bytes would
+/// silently drop the page counters and the page size.
+fn decode_sysctl_uint(buf: &[u8; 8], size: usize) -> Option<u64> {
+    match size {
+        8 => Some(u64::from_ne_bytes(*buf)),
+        4 => Some(u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64),
+        _ => None,
+    }
+}
+
+/// `sysctlbyname` for an integer value (`hw.memsize`, `hw.pagesize`,
+/// `vm.page_*`), 4 or 8 bytes wide.
 fn sysctl_u64(name: &str) -> Option<u64> {
     let cname = CString::new(name).ok()?;
-    let mut value: u64 = 0;
-    let mut size = size_of::<u64>();
-    // SAFETY: sysctlbyname writes at most `size` bytes into `value`.
+    let mut buf = [0u8; size_of::<u64>()];
+    let mut size = buf.len();
+    // SAFETY: sysctlbyname writes at most `size` bytes into `buf`.
     let rc = unsafe {
         libc::sysctlbyname(
             cname.as_ptr(),
-            &mut value as *mut u64 as *mut libc::c_void,
+            buf.as_mut_ptr() as *mut libc::c_void,
             &mut size,
             std::ptr::null_mut(),
             0,
         )
     };
-    if rc == 0 && size == size_of::<u64>() {
-        Some(value)
-    } else {
-        None
+    if rc != 0 {
+        return None;
     }
+    decode_sysctl_uint(&buf, size)
 }
 
 /// `sysctlbyname` for a string value (`kern.hostname`, `kern.osrelease`).
@@ -541,6 +551,17 @@ mod tests {
         assert!(found.rss_bytes > 0);
         assert!(found.threads >= 1);
         assert!(found.start_key > 0);
+    }
+
+    #[test]
+    fn integer_sysctls_decode_as_4_or_8_bytes() {
+        let quad = 6_442_450_944u64.to_ne_bytes();
+        assert_eq!(decode_sysctl_uint(&quad, 8), Some(6_442_450_944));
+        let mut buf = [0u8; 8];
+        buf[..4].copy_from_slice(&16384u32.to_ne_bytes());
+        assert_eq!(decode_sysctl_uint(&buf, 4), Some(16384));
+        assert_eq!(decode_sysctl_uint(&buf, 0), None);
+        assert_eq!(decode_sysctl_uint(&buf, 2), None);
     }
 
     #[test]
