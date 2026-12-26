@@ -33,7 +33,7 @@ Previews are capped at 240 characters per line and `--preview-lines` lines.
 ## Installer
 
 The one-command installer (`install.sh`, see
-[installation.md](installation.md#quick-install-one-command)) reports failures
+[installation.md](installation.md#quick-install-linux-and-macos)) reports failures
 as `muxito-install: error: …` and exits non-zero without touching an existing
 installation.
 
@@ -47,6 +47,11 @@ installation.
 | `… exists and does not look like a muxito binary` | Another file named `muxito` is already in the install directory. Remove it or pass `--dir`. |
 | `required command not found: …` | Install the missing tool (`curl`, `tar`, `sha256sum`/`shasum`). |
 | `muxito: command not found` after installing | `~/.local/bin` is not on your `PATH`; the installer prints the exact `export` line to add. |
+| `needs glibc 2.35 but this system has glibc …` | The Linux archives are built on Ubuntu 22.04. Build from source on an older distribution. |
+| `unsupported operating system: …` on a Windows shell | Use `install.ps1` in PowerShell; `install.sh` is for Linux and macOS. |
+| macOS refuses to start the binary (Gatekeeper) | The archives are unsigned and not notarised. Allow the binary in *Privacy & Security*, or build from source. |
+| `irm … | iex` blocked by the execution policy | Run the script explicitly: `powershell -ExecutionPolicy Bypass -File install.ps1` (the policy itself is not changed). |
+| Windows: `ssh.exe` not found | Enable the OpenSSH client: `Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0` in an elevated PowerShell. |
 | `tmux was not found on PATH` / `ssh was not found on PATH` | Warnings only: the binary is installed, but local monitoring needs tmux and remote hosts need an OpenSSH client. |
 
 ## tmux
@@ -173,6 +178,19 @@ intervals. Causes: a busy or stuck tmux server, a suspended machine, or a
 remote connection hanging — every SSH call has a timeout, after which the host
 is marked `!` and its data stays visible as stale. `r` requests an immediate
 sample; the terminal stays responsive throughout.
+
+## Platform-specific behaviour
+
+- **Windows**: local monitoring is not supported in 0.3.0. Running `muxito`
+  without `--host`/`--hosts` exits with an explanation and examples such as
+  `muxito --host user@server.example.com`. Remote hosts are reached through
+  one persistent SSH session per host; if it drops, restart muxito to
+  reconnect.
+- **macOS**: local monitoring uses libproc/sysctl without root or privacy
+  prompts. Processes whose task info is not readable by your user are
+  skipped (no zero values are shown). There are no local GPU metrics; remote
+  Linux GPU metrics still work through `nvidia-smi`.
+- **Linux ARM64**: no prebuilt archive in 0.3.0; build from source.
 
 ## Meaning of `N/A`
 

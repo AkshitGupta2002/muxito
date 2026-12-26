@@ -383,6 +383,29 @@ What was built, and where the implementation differs from the design above:
   custom port, multi-host merge, failure isolation, GPU via `nvidia-smi`,
   search/capture, master cleanup).
 
+## 12b. Windows: persistent single-connection transport
+
+OpenSSH's multiplexing options do not exist in the native Windows client,
+so 0.3.0 adds `collector::ssh_persistent`, used when `cfg(not(unix))`:
+
+- One `ssh -T -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o
+  ConnectTimeout=10 [-p PORT] <dest> sh -c <loop>` process per host, started
+  in `ensure_master()` before the dashboard enters raw mode so OpenSSH can
+  prompt interactively.
+- The remote loop is a fixed POSIX `sh` script with `set -f`. Requests:
+  `run <flags>` + script lines + `__MUXITO_SCRIPT_END__` -> payload ending in
+  `#end`; `cap %N <lines>` -> `D `-prefixed captured lines then `E`; `ping` ->
+  `PONG`; `quit` -> loop exits.
+- Client-side validation: flags are `+topo`/`+gpu` only, pane ids must be
+  `%<digits>`, line counts numeric; the script is streamed, never
+  interpolated into the command line.
+- Limits: 200,000 lines and the same 8 MiB / 2 MiB byte caps as the Unix
+  transport, per-request timeouts (cycle timeout on `run`, 5 s on `cap`).
+  A timeout or closed pipe kills the child and marks the session broken;
+  later requests fail fast with "restart muxito to reconnect".
+- Tests: four Unix unit tests drive the protocol against a local `sh`
+  stand-in for `ssh`; the Windows build is compile-checked in CI.
+
 ## 12. Open questions (remaining)
 
 - Re-authentication inside a running dashboard: interactive prompts currently

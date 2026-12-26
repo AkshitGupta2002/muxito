@@ -4,27 +4,84 @@ All notable changes to muxito are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-26
+
+First cross-platform release: native macOS and native Windows (remote-only)
+support on top of the Linux release, with a shared platform layer, a
+persistent SSH transport for platforms without OpenSSH multiplexing, and
+installers for every supported platform.
 
 ### Added
 
-- **`install.sh`**: one-command installer for the prebuilt Linux x86_64 binary
-  (`curl -fsSL …/install.sh | sh`). It resolves the latest or a pinned
-  (`--version`) GitHub release, downloads the archive over HTTPS, verifies the
-  published SHA-256 checksum, inspects the archive before extracting it,
-  checks glibc and shared-library compatibility, installs into `~/.local/bin`
-  (`--dir` to override), supports `--no-gpu`, and reports missing `tmux`/`ssh`
-  and `PATH` settings. It never uses `sudo`, never edits shell profiles and
-  never compiles from source.
-- Installer tests (`tests/install_test.sh`) with a local fake GitHub release
-  mirror (`tests/installer/fake-curl`, `tests/installer/fake-uname`), run in CI
-  without network access.
+- **Platform abstraction** (`collector::platform`): normalized process and host
+  records (`ProcInfo` with CPU time parameterised by `ticks_per_sec` and RSS in
+  bytes, `CpuTimes`, `MemInfo`, `HostFacts`, `HostSample`), the CPU-difference
+  helpers, and a per-target backend. The Linux `/proc` reader moved to
+  `collector::linux`; NVML is compiled only for Linux targets.
+- **Native macOS local collector** (`collector::macos`): processes through
+  `proc_listallpids`/`proc_pidinfo` (ppid, name, state, start time, cumulative
+  CPU time in nanoseconds, resident bytes, thread count), host CPU through
+  `sysctl(KERN_CPTIME/KERN_CPTIME2)` per core and aggregate, memory through
+  `hw.memsize`, `vm.page_*` and `vm.swapusage`, load average, hostname/kernel
+  and the distribution name from `SystemVersion.plist`. No subprocesses, no
+  root, no privacy prompts; compile-time layout assertions guard the FFI
+  structs. Apple Silicon and Intel macos builds.
+- **Native Windows executable** (`x86_64-pc-windows-msvc`): remote monitoring
+  of Linux hosts over SSH (`--host`, `--hosts`, `--port`, custom per-host
+  ports, multi-host dashboards, previews, search, JSON output). Local
+  monitoring is refused on Windows with an explanation and examples.
+- **Persistent SSH transport** (`collector::ssh_persistent`) for platforms
+  without OpenSSH multiplexing: one authenticated `ssh` process per host runs a
+  fixed POSIX `sh` request loop (`run`/`cap`/`ping`/`quit`) with line-framed,
+  size- and time-bounded replies, client-side flag/pane-id validation, timeout
+  handling that kills and marks a session broken, and sentinel-delimited script
+  streaming. Used by Windows; covered by Unix unit tests against a local `sh`
+  stand-in for `ssh`.
+- **`install.sh` for macOS**: detects Linux x86_64, macOS arm64 and macOS
+  x86_64, downloads the matching archive, keeps every existing check (HTTPS,
+  SHA-256, archive inspection before extraction, no sudo, no profile edits).
+- **`install.ps1` for Windows** (PowerShell 5.1+ and 7): resolves the latest or
+  a pinned release, downloads `muxito-<tag>-windows-x86_64.zip`, verifies the
+  published SHA-256, inspects the archive entries, installs `muxito.exe` into
+  `%LOCALAPPDATA%\Programs\muxito` (or `-Dir`), refuses to replace a non-muxito
+  file, offers `-AddToPath` (user PATH only) and reports a missing OpenSSH
+  client. `-Archive`/`-Checksum` install from local files (offline and tests).
+- **Tests**: installer tests now cover both macOS architectures and the
+  Windows-shell refusal (31 cases); `tests/install_ps1_test.ps1` exercises
+  install.ps1 on Windows without network; four unit tests cover the persistent
+  transport.
+- **CI**: new native macOS job (Apple Silicon tests plus an Intel compile
+  check) and native Windows job (clippy, tests, release build, PowerShell
+  installer syntax check and tests).
+- **Release packaging**: `muxito-<tag>-linux-x86_64.tar.gz`,
+  `-linux-x86_64-nogpu.tar.gz`, `-macos-arm64.tar.gz`, `-macos-x86_64.tar.gz`
+  and `-windows-x86_64.zip`, each with a `.sha256` file plus a combined
+  `SHA256SUMS`.
+- `docs/release-process.md`: branch model, integration flow, CI requirements,
+  release-candidate validation, tagging, maintenance and rollback procedures.
 
 ### Changed
 
-- Installation docs now lead with the one-command binary install; Cargo
-  builds moved to a "Build from source" section. Ordinary users do not need
-  Rust or Cargo.
+- Host CPU is now reported consistently as percent of one logical core summed
+  over all logical cores (the dashboard and reports already divided by the
+  core count, so the header showed a value that was too low on multi-core
+  machines).
+- Linux release archives are built on `ubuntu-22.04`, lowering the glibc
+  requirement from 2.39 to 2.35.
+- Linux installer: unknown platforms now point Windows users at `install.ps1`;
+  `--no-gpu` on macOS explains that there is only one macOS build.
+- Version 0.3.0.
+
+### Known limitations
+
+- Windows support is remote-only; there is no local Windows tmux monitoring.
+- macOS local GPU monitoring is not provided (remote Linux GPU metrics still
+  work through `nvidia-smi`); Apple GPU accounting is out of scope.
+- The macOS build is unsigned and not notarised; macOS archives need macOS 11
+  or newer. The Windows executable is unsigned.
+- Windows has no OpenSSH multiplexing: one persistent connection per host is
+  used instead, and if it drops, the host stays failed until muxito is
+  restarted.
 
 ## [0.2.0] - 2026-12-24
 

@@ -20,6 +20,16 @@ interchangeable:
 Not measured: wide-area SSH latency, remote-host CPU cost of the collector
 script, 50–200 *real* sessions, or long-running (hours) memory behaviour.
 
+## Platforms measured
+
+All numbers in this file are for the **Linux** release binary. The macOS
+(arm64/x86_64) and Windows executables were added in 0.3.0 and have not
+been benchmarked yet, so no figures are given for them: the shared engine
+code (attribution, aggregation, activity, history) is identical, while the
+local collectors differ (`/proc` vs libproc/sysctl) and Windows runs no
+local collector at all. Binary sizes for the new platforms will be recorded
+here once a CI release build has produced them.
+
 ## Environment
 
 | | |

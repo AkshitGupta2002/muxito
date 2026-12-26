@@ -63,7 +63,14 @@ In scope:
   subprocesses;
 - SSH issues: weakening host-key verification, leaking credentials into argv,
   environment, files or error messages, or connecting to hosts that were not
-  requested;
+  requested; issues in the Windows persistent transport (unvalidated request
+  text, unbounded replies, a remote loop that is not fixed);
+- installers (`install.sh`, `install.ps1`): path traversal or absolute paths
+  in archives, accepting a checksum mismatch, overwriting a file that is not
+  muxito, writing outside the chosen install directory, requiring or using
+  elevated rights;
+- the macOS collector: reading data the user is not entitled to see, requiring
+  privacy prompts or root, or fabricating metrics for unreadable processes;
 - reading files outside `/proc`, the tmux socket and the SSH control directory.
 
 Out of scope:
@@ -83,7 +90,8 @@ Out of scope:
 | captured pane content | escape sequences and control characters stripped, 240 chars/line, bounded line count, never written to disk |
 | `--host` / `--hosts` / `--port` | validated (no whitespace, port 1–65535, at most 16 hosts); passed to `ssh` as separate argv elements, no local shell |
 | pane ids for previews | must match `%` followed by 1–11 digits before being passed to `capture-pane` |
-| remote command | a fixed embedded POSIX `sh` script streamed over stdin; flags are one of `+topo`, `+gpu` |
+| remote command | a fixed embedded POSIX `sh` script streamed over stdin; flags are one of `+topo`, `+gpu`. On Windows the same script is streamed into a fixed `sh` request loop over one persistent SSH session; replies are framed and bounded in size and time |
+| release archives | SHA-256 verified before extraction; entry list checked (single top-level directory, no absolute paths, no `..`, regular files only, <= 64 entries); macOS and Windows binaries are unsigned and documented as such |
 | SSH control sockets | created in `$XDG_RUNTIME_DIR/muxito-control` (0700) or `/tmp/muxito-<uid>`; only muxito's own sockets are removed on exit |
 
 ## Privacy

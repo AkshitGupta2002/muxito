@@ -7,7 +7,8 @@
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#requirements)
 
 muxito is a lightweight, agentless terminal dashboard for monitoring local and
-remote tmux sessions, resource consumption and terminal activity.
+remote tmux sessions, resource consumption and terminal activity. It runs
+natively on Linux, macOS and Windows (remote monitoring on Windows).
 
 It shows every tmux session on a machine in one screen — with CPU, memory and
 (where available) GPU memory per session, pane and process, a live preview of
@@ -33,6 +34,8 @@ connections — to the network.
   freeze, expand and in-preview search.
 - **Activity indicators** — deterministic heuristics with configurable
   thresholds — plus a bounded history and an observed-event timeline.
+- **Native on three platforms**: Linux (with NVML GPU metrics), macOS (Apple
+  Silicon and Intel) and Windows (remote monitoring through its own SSH client).
 - **Remote hosts over SSH without installing anything there**: `--host`,
   `--hosts`, `--port`, per-host `host:port`; your keys, SSH agent, password
   prompt and `~/.ssh/config` all work as usual.
@@ -107,19 +110,34 @@ regenerates them ([docs/assets/capture-text.sh](docs/assets/capture-text.sh))
 and instructions for taking PNG screenshots of a real terminal. No PNG
 screenshots are committed yet.
 
+## Platform support
+
+| Platform | Local monitoring | Remote Linux hosts over SSH | Notes |
+| --- | --- | --- | --- |
+| Linux x86_64 (incl. WSL 2) | yes | yes | GPU metrics through NVML; archives built on Ubuntu 22.04 (glibc 2.35+) |
+| macOS arm64 (Apple Silicon) | yes | yes | local GPU metrics are not provided |
+| macOS x86_64 (Intel) | yes | yes | local GPU metrics are not provided |
+| Windows 10/11 x86_64 | **no** (remote-only) | yes | native `muxito.exe`; CMD, PowerShell 5.1/7, Windows Terminal, Git Bash |
+
+Every platform has the same CLI, the same three dashboard views and the same
+JSON output. "Local monitoring" means the host muxito itself runs on; remote
+monitoring needs only an SSH server, tmux, `/proc` and a POSIX shell on the
+target — nothing is installed there.
+
 ## Requirements
 
 | | |
 | --- | --- |
-| Operating system | Linux (x86_64 tested, WSL 2 works); macOS and BSD are not supported |
-| Local monitoring | tmux and a running tmux server |
-| Remote monitoring | an OpenSSH client (`ssh`) on the machine running muxito; `tmux`, `/proc` and a POSIX shell on the monitored hosts |
-| Optional GPU metrics | NVIDIA driver with NVML locally, or an existing `nvidia-smi` on remote hosts |
-| Installing the prebuilt binary | Linux x86_64 with `curl`, `tar` and `sha256sum`; **no Rust or Cargo needed** |
+| Operating system | Linux x86_64, macOS 11+ (arm64, x86_64) or Windows 10/11 x86_64 |
+| Local monitoring (Linux) | tmux and a running tmux server; `/proc` |
+| Local monitoring (macOS) | tmux (for example `brew install tmux`) |
+| Remote monitoring | an OpenSSH client (`ssh`) on the machine running muxito; `tmux`, Linux `/proc` and a POSIX shell on the monitored hosts |
+| Optional GPU metrics | NVIDIA driver with NVML on Linux; `nvidia-smi` on remote hosts |
+| Installing the prebuilt binary | `curl`, `tar` and `sha256sum`/`shasum` on Unix; PowerShell 5.1+ on Windows — **no Rust or Cargo needed** |
 | Building from source | Rust 1.85 or newer with `cargo` (no C compiler needed — NVML is loaded at runtime) |
 | Not required | root, a browser, a database, Python, or any agent on remote hosts |
 
-On Ubuntu/Debian the prerequisites are two packages:
+On Ubuntu/Debian:
 
 ```bash
 sudo apt-get update
@@ -128,88 +146,132 @@ sudo apt-get install -y tmux openssh-client
 sudo apt-get install -y build-essential pkg-config curl
 ```
 
+```powershell
+# Windows: enable the OpenSSH client (already present on Windows 11) if missing
+Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0
+```
+
 For remote hosts, nothing is installed there: muxito runs the `ssh` you already
 have. A remote host needs tmux, Linux `/proc`, a POSIX shell and — only for
 remote GPU numbers — `nvidia-smi`.
 
 ## Installation
 
-Ordinary users do not need Rust, Cargo, Git or a compiler: install the
-prebuilt Linux x86_64 binary with one command.
+Ordinary users do not need Rust, Cargo, Git or a compiler.
 
 ### One-command install
+
+**Linux and macOS:**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.sh | sh
 ```
 
-The script detects the platform, downloads the latest release archive from
-GitHub over HTTPS, verifies its SHA-256 checksum, checks that the binary can
-run on this system (glibc and shared libraries) and installs it as
-`~/.local/bin/muxito`. It needs only `curl`, `tar` and `sha256sum`, never uses
-`sudo`, never edits your shell profile and never compiles anything.
+The script detects the platform (Linux x86_64, macOS Apple Silicon or Intel),
+downloads the matching release archive from GitHub over HTTPS, verifies its
+SHA-256 checksum, inspects the archive, checks that the binary can run on this
+system (glibc and shared libraries on Linux) and installs it as
+`~/.local/bin/muxito`. It needs only `curl`, `tar` and `sha256sum` (or
+`shasum`), never uses `sudo`, never edits your shell profile and never compiles
+anything.
 
 ```text
 muxito installer
 
 Platform: Linux x86_64
-Release: v0.2.0
+Release: v0.3.0
 Downloading release archive...
 Verifying checksum... OK
 Installing... OK
 
-muxito 0.2.0 installed successfully.
+muxito 0.3.0 installed successfully.
 
 Run: muxito
 ```
 
-| Option | Effect |
+**Windows** (PowerShell 5.1 or PowerShell 7, no administrator rights needed):
+
+```powershell
+irm https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.ps1 | iex
+```
+
+This downloads `muxito-<tag>-windows-x86_64.zip`, verifies the published
+SHA-256, inspects the archive entries, installs `muxito.exe` into
+`%LOCALAPPDATA%\Programs\muxito` and checks that it runs. Prefer to read it
+first? Download `install.ps1`, review it, then run
+`powershell -ExecutionPolicy Bypass -File install.ps1`.
+
+| Option (`install.sh`) | Effect |
 | --- | --- |
-| `--version <TAG>` | install a specific release, for example `--version v0.2.0` (or `0.2.0`) |
-| `--no-gpu` | install the build without NVIDIA/NVML support |
+| `--version <TAG>` | install a specific release, for example `--version v0.3.0` (or `0.3.0`) |
+| `--no-gpu` | install the build without NVIDIA/NVML support (Linux) |
 | `--dir <PATH>` | install into `<PATH>` instead of `~/.local/bin` |
 | `--help` | show usage |
 
-If `~/.local/bin` is not on your `PATH`, the installer prints the exact
-`export` line and the line to add to `~/.bashrc` or `~/.zshrc`; you run it, the
-installer never modifies your shell files. It also warns (and continues) when
-`tmux` or `ssh` is missing and explains what each is needed for.
+| Option (`install.ps1`) | Effect |
+| --- | --- |
+| `-Version <TAG>` | install a specific release, for example `-Version v0.3.0` |
+| `-Dir <PATH>` | install directory (default `%LOCALAPPDATA%\Programs\muxito`) |
+| `-AddToPath` | append the install directory to the user `PATH` |
+| `-Archive <ZIP> -Checksum <FILE>` | install from an archive that is already on disk |
+| `-Help` | show usage |
 
-The script can be read before it is run:
+If the install directory is not on your `PATH`, both installers print the
+exact line to run (`export PATH=...` on Unix, `$env:Path = ...` or
+`-AddToPath` on Windows); neither modifies shell profiles by itself. They also
+warn when `tmux` (Unix) or `ssh.exe` (Windows) is missing and explain what is
+needed.
+
+Both scripts can be inspected before they run:
 
 ```bash
 curl -fsSL -o install.sh https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.sh
 less install.sh
 sh install.sh
+
+curl -fsSL -o install.ps1 https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.ps1
+notepad install.ps1
+powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
 ### Manual binary download (without the script)
 
-Every version tag such as `v0.2.0` publishes two archives on the
+Every version tag such as `v0.3.0` publishes these archives on the
 [GitHub Releases](https://github.com/AkshitGupta2002/muxito/releases) page:
 
 ```text
-muxito-v0.2.0-linux-x86_64.tar.gz          # with NVIDIA/NVML support
-muxito-v0.2.0-linux-x86_64-nogpu.tar.gz    # without GPU support
-muxito-v0.2.0-linux-x86_64.tar.gz.sha256
-muxito-v0.2.0-linux-x86_64-nogpu.tar.gz.sha256
-SHA256SUMS
+muxito-v0.3.0-linux-x86_64.tar.gz          # Linux with NVIDIA/NVML support
+muxito-v0.3.0-linux-x86_64-nogpu.tar.gz    # Linux without GPU support
+muxito-v0.3.0-macos-arm64.tar.gz           # macOS Apple Silicon
+muxito-v0.3.0-macos-x86_64.tar.gz          # macOS Intel
+muxito-v0.3.0-windows-x86_64.zip           # Windows (remote monitoring only)
+SHA256SUMS                                 # all checksums in one file
 ```
 
-Each archive contains the `muxito` executable, `LICENSE`, `README.md`,
-`CHANGELOG.md` and an `INSTALL.txt`:
+Each archive contains the executable (`muxito` or `muxito.exe`), `LICENSE`,
+`README.md`, `CHANGELOG.md` and an `INSTALL.txt`, and has a `.sha256` file:
 
 ```bash
-sha256sum -c muxito-v0.2.0-linux-x86_64.tar.gz.sha256
-tar -xzf muxito-v0.2.0-linux-x86_64.tar.gz
+# Linux / macOS (from the release page)
+sha256sum -c muxito-v0.3.0-linux-x86_64.tar.gz.sha256
+tar -xzf muxito-v0.3.0-linux-x86_64.tar.gz
 mkdir -p ~/.local/bin
-install -m 755 muxito-v0.2.0-linux-x86_64/muxito ~/.local/bin/muxito
+install -m 755 muxito-v0.3.0-linux-x86_64/muxito ~/.local/bin/muxito
 muxito --version
 ```
 
-The prebuilt binaries are built on `ubuntu-latest` for x86_64 and link against
-glibc; they run on distributions with that glibc (2.39) or newer. On older
-systems, build from source.
+```powershell
+# Windows
+Expand-Archive .\muxito-v0.3.0-windows-x86_64.zip -DestinationPath .
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\muxito" | Out-Null
+Copy-Item .\muxito-v0.3.0-windows-x86_64\muxito.exe "$env:LOCALAPPDATA\Programs\muxito\muxito.exe"
+```
+
+The Linux archives are built on Ubuntu 22.04 and need glibc 2.35 or newer. The
+macOS archives need macOS 11 or newer and are **unsigned and not notarised**
+(no Apple Developer signing was done); Gatekeeper may ask for confirmation on
+first launch. The Windows executable is **unsigned** as well. Build from source
+if you need a binary for another architecture or an older system.
 
 ### Build from source
 
@@ -228,7 +290,7 @@ cargo install --path . --locked        # installs ~/.cargo/bin/muxito
 
 # or install directly from GitHub, optionally pinned to a release tag
 cargo install --git https://github.com/AkshitGupta2002/muxito.git --locked
-cargo install --git https://github.com/AkshitGupta2002/muxito.git --tag v0.2.0 --locked
+cargo install --git https://github.com/AkshitGupta2002/muxito.git --tag v0.3.0 --locked
 
 # without NVIDIA/NVML support (either route)
 cargo install --path . --locked --no-default-features
@@ -241,7 +303,7 @@ identical.
 ### Verify
 
 ```bash
-muxito --version     # muxito 0.2.0
+muxito --version     # muxito 0.3.0
 muxito --help
 muxito               # interactive dashboard; q quits
 ```
@@ -251,7 +313,10 @@ muxito               # interactive dashboard; q quits
 ```bash
 # one-command install: run the same command again, or pin a version
 curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.sh | sh
-curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.sh | sh -s -- --version v0.2.0
+curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.sh | sh -s -- --version v0.3.0
+# Windows (PowerShell)
+#   irm https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.ps1 | iex
+#   install.ps1 -Version v0.3.0
 
 # source install
 cd muxito && git pull
@@ -263,9 +328,12 @@ cargo install --path . --force --locked
 ### Uninstall
 
 ```bash
-rm ~/.local/bin/muxito          # one-command install or manual download
+rm ~/.local/bin/muxito          # Linux/macOS one-command install or manual download
 cargo uninstall muxito          # source install (~/.cargo/bin/muxito)
 ```
+
+On Windows delete `%LOCALAPPDATA%\Programs\muxito\muxito.exe` (and the
+directory if it is empty); nothing else is stored.
 
 muxito keeps no configuration, cache or data files, so there is nothing else
 to remove. muxito is not on crates.io, Homebrew, APT or any other package
@@ -373,8 +441,9 @@ is in [docs/keyboard-shortcuts.md](docs/keyboard-shortcuts.md).
 
 ## Performance
 
-Measured with the release binary on one development machine (WSL 2, 8 logical
-CPUs, 6.7 GiB RAM, rustc 1.100), 2026-12-24. The full method, the raw numbers
+Measured with the Linux release binary on one development machine (WSL 2, 8
+logical CPUs, 6.7 GiB RAM, rustc 1.100), 2026-12-24. macOS and Windows binaries
+have not been benchmarked yet; no numbers are claimed for them. The full method, the raw numbers
 and the caveats are in [docs/performance.md](docs/performance.md).
 
 **Full application, local workload** (isolated tmux server, 6-second windows):
@@ -432,7 +501,11 @@ Semantics, thresholds and indicator rules:
 
 ## Known limitations
 
-- **Linux only** (including WSL 2). `/proc`, `sysconf` and tmux are required.
+- **Platform limits**: Linux (incl. WSL 2) and macOS support local and remote
+  monitoring; **Windows 0.3.0 is remote-only** (no local Windows tmux
+  monitoring). macOS has no local GPU metrics; Apple GPU accounting is out of
+  scope. The macOS and Windows binaries are unsigned; the macOS archives are
+  not notarised. Linux archives need glibc 2.35 or newer.
 - **RSS is an estimate**; unattributed processes (daemons, other users, the tmux
   server itself) are not part of session totals.
 - **GPU**: NVIDIA only, VRAM only per session; loading NVML costs ~22 MiB
@@ -484,6 +557,8 @@ Reporting a vulnerability and the full threat model: [SECURITY.md](SECURITY.md).
 - [docs/ssh-architecture.md](docs/ssh-architecture.md) — remote collector,
   payload format, security review.
 - [docs/performance.md](docs/performance.md) — method, results, caveats.
+- [docs/release-process.md](docs/release-process.md) — branching, CI, release
+  candidates, tagging, maintenance and rollback.
 - [docs/roadmap.md](docs/roadmap.md) — planned work and open questions.
 - [benchmarks/README.md](benchmarks/README.md) — reproducing the numbers.
 - [docs/assets/README.md](docs/assets/README.md) — captures and screenshots.
