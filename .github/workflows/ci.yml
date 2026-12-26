@@ -1,6 +1,6 @@
 name: CI
 
-# Runs on main, develop, feature, release, maintenance and hotfix branches.
+# Runs on main, develop, feature, fix, release, maintenance and hotfix branches.
 # Publishing a GitHub Release happens only in release.yml, which is restricted
 # to version tags (v*).
 on:
@@ -9,6 +9,7 @@ on:
       - main
       - develop
       - 'feature/**'
+      - 'fix/**'
       - 'release/**'
       - 'maintenance/**'
       - 'hotfix/**'
@@ -117,7 +118,9 @@ jobs:
 
   macos:
     name: macOS (Apple Silicon native, Intel build)
-    runs-on: macos-14
+    # macos-15 is a current standard GitHub-hosted Apple Silicon (arm64) image;
+    # the Intel binary is cross-compiled on it. macos-14 is retired.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
