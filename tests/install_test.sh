@@ -35,13 +35,14 @@ trap 'rm -rf -- "$WORK"; exit 143' TERM
 
 # --- fake release mirror ----------------------------------------------------
 
-# make_archive MIRROR_DIR TAG SUFFIX [BINARY]
+# make_archive MIRROR_DIR TAG PLATFORM SUFFIX [BINARY]
 make_archive() {
     mdir=$1
     tag=$2
-    suffix=$3
-    src=${4:-$BINARY}
-    top="muxito-${tag}-linux-x86_64${suffix}"
+    platform=$3
+    suffix=$4
+    src=${5:-$BINARY}
+    top="muxito-${tag}-${platform}${suffix}"
     stage="$WORK/stage/$top"
     rm -rf "$stage"
     mkdir -p "$stage"
@@ -57,8 +58,10 @@ make_archive() {
 
 MIRROR_BASE="$WORK/mirror-base"
 mkdir -p "$MIRROR_BASE"
-make_archive "$MIRROR_BASE" "$TAG" ""
-make_archive "$MIRROR_BASE" "$TAG" "-nogpu"
+make_archive "$MIRROR_BASE" "$TAG" linux-x86_64 ""
+make_archive "$MIRROR_BASE" "$TAG" linux-x86_64 "-nogpu"
+make_archive "$MIRROR_BASE" "$TAG" macos-arm64 ""
+make_archive "$MIRROR_BASE" "$TAG" macos-x86_64 ""
 printf '{"tag_name": "%s", "name": "muxito %s"}\n' "$TAG" "$TAG" > "$MIRROR_BASE/latest.json"
 printf '%s\n' "$TAG" > "$MIRROR_BASE/latest_tag"
 
@@ -317,15 +320,16 @@ make_restricted_path() {
     done
 }
 
-# make_simple_archive MIRROR TAG MEMBER_FILE CONTENT
+# make_simple_archive MIRROR TAG PLATFORM MEMBER_FILE CONTENT
 # Builds an archive for TAG with a single file MEMBER_FILE inside the usual
 # top-level directory, plus its checksum file.
 make_simple_archive() {
     mdir=$1
     tag=$2
-    member=$3
-    content=$4
-    top="muxito-${tag}-linux-x86_64"
+    platform=$3
+    member=$4
+    content=$5
+    top="muxito-${tag}-${platform}"
     stage="$WORK/simple-$tag"
     rm -rf "$stage"
     mkdir -p "$stage/$top"
@@ -401,12 +405,55 @@ expect_err "unsupported architecture: aarch64"
 expect_no_curl
 case_end
 
-new_case unsupported-os-macos
-OS_VAL="Darwin"
+new_case unsupported-os-windows-shell
+OS_VAL="MINGW64_NT-10.0"
 run_installer
 expect_rc 1
-expect_err "macOS is not supported yet"
-expect_err "planned for a future release"
+expect_err "unsupported operating system: MINGW64_NT-10.0"
+expect_err "install.ps1"
+expect_no_curl
+case_end
+
+# --- macOS detection and archives ------------------------------------------ 
+
+new_case macos-arm64
+OS_VAL="Darwin"
+ARCH_VAL="arm64"
+run_installer
+expect_rc 0
+expect_out "Platform: macOS arm64"
+expect_out "Release: $TAG"
+expect_curl "releases/download/$TAG/muxito-$TAG-macos-arm64.tar.gz"
+expect_curl "releases/download/$TAG/muxito-$TAG-macos-arm64.tar.gz.sha256"
+expect_binary "$CASE/home/.local/bin/muxito"
+case_end
+
+new_case macos-x86_64
+OS_VAL="Darwin"
+ARCH_VAL="x86_64"
+run_installer
+expect_rc 0
+expect_out "Platform: macOS x86_64"
+expect_curl "releases/download/$TAG/muxito-$TAG-macos-x86_64.tar.gz"
+expect_binary "$CASE/home/.local/bin/muxito"
+case_end
+
+new_case macos-no-gpu-note
+OS_VAL="Darwin"
+ARCH_VAL="arm64"
+run_installer --no-gpu
+expect_rc 0
+expect_out "no local GPU monitoring"
+expect_curl "releases/download/$TAG/muxito-$TAG-macos-arm64.tar.gz"
+expect_binary "$CASE/home/.local/bin/muxito"
+case_end
+
+new_case macos-unsupported-arch
+OS_VAL="Darwin"
+ARCH_VAL="ppc64"
+run_installer
+expect_rc 1
+expect_err "unsupported architecture: ppc64"
 expect_no_curl
 case_end
 
@@ -469,7 +516,7 @@ case_end
 # --- archive without the muxito binary -----------------------------------
 
 new_case archive-without-binary
-make_simple_archive "$CASE/mirror" v9.9.8 LICENSE "MIT"
+make_simple_archive "$CASE/mirror" v9.9.8 linux-x86_64 LICENSE "MIT"
 run_installer --version v9.9.8 --dir "$CASE/out"
 expect_rc 1
 expect_err "does not contain"
@@ -479,7 +526,7 @@ case_end
 # --- binary that needs a newer glibc -------------------------------------
 
 new_case glibc-too-new
-make_simple_archive "$CASE/mirror" v9.9.7 muxito "GLIBC_2.34 GLIBC_2.99
+make_simple_archive "$CASE/mirror" v9.9.7 linux-x86_64 muxito "GLIBC_2.34 GLIBC_2.99
 "
 run_installer --version v9.9.7 --dir "$CASE/out"
 expect_rc 1

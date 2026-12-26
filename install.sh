@@ -1,9 +1,11 @@
 #!/bin/sh
 # muxito installer
 #
-# Downloads a prebuilt muxito release binary for Linux x86_64, checks its
-# SHA-256 checksum and installs it as ~/.local/bin/muxito (or the directory
-# given with --dir).
+# Downloads a prebuilt muxito release binary for Linux x86_64 or macOS
+# (Apple Silicon / Intel), checks its SHA-256 checksum and installs it as
+# ~/.local/bin/muxito (or the directory given with --dir).
+#
+# Windows is not handled here: use install.ps1 (PowerShell).
 #
 #   curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.sh | sh
 #
@@ -157,30 +159,48 @@ say ""
 
 # --- platform detection -----------------------------------------------------
 
-OS=$(uname -s 2>/dev/null || printf 'unknown')
-ARCH=$(uname -m 2>/dev/null || printf 'unknown')
+OS_NAME=$(uname -s 2>/dev/null || printf 'unknown')
+ARCH_RAW=$(uname -m 2>/dev/null || printf 'unknown')
 
-case "$OS" in
+# Release archives are named muxito-<tag>-<platform>[-nogpu].tar.gz.
+PLATFORM=""
+OS_LABEL=""
+ARCH_LABEL=""
+case "$OS_NAME" in
     Linux)
+        OS_LABEL="Linux"
+        case "$ARCH_RAW" in
+            x86_64|amd64)
+                ARCH_LABEL="x86_64"
+                PLATFORM="linux-x86_64"
+                ;;
+            *)
+                die "unsupported architecture: $ARCH_RAW (Linux archives are published for x86_64 only; build from source if you need another architecture)"
+                ;;
+        esac
         ;;
     Darwin)
-        die "macOS is not supported yet: there is no prebuilt binary and muxito needs Linux /proc. Native macOS support is planned for a future release."
+        OS_LABEL="macOS"
+        case "$ARCH_RAW" in
+            arm64|aarch64)
+                ARCH_LABEL="arm64"
+                PLATFORM="macos-arm64"
+                ;;
+            x86_64|amd64)
+                ARCH_LABEL="x86_64"
+                PLATFORM="macos-x86_64"
+                ;;
+            *)
+                die "unsupported architecture: $ARCH_RAW (macOS archives are published for Apple Silicon and Intel)"
+                ;;
+        esac
         ;;
     *)
-        die "unsupported operating system: $OS (muxito runs on Linux, including WSL 2)"
+        die "unsupported operating system: $OS_NAME (muxito runs on Linux, including WSL 2, and macOS; on Windows run install.ps1 in PowerShell)"
         ;;
 esac
 
-case "$ARCH" in
-    x86_64|amd64)
-        ARCH="x86_64"
-        ;;
-    *)
-        die "unsupported architecture: $ARCH (release binaries are published for Linux x86_64 only; build from source if you need another architecture)"
-        ;;
-esac
-
-say "Platform: $OS $ARCH"
+say "Platform: $OS_LABEL $ARCH_LABEL"
 
 # --- required tools ---------------------------------------------------------
 
@@ -233,11 +253,19 @@ say "Release: $TAG"
 
 SUFFIX=""
 if [ "$NO_GPU" = "1" ] || [ "$NO_GPU" = "true" ]; then
-    SUFFIX="-nogpu"
-    say "Variant: no-GPU build (no NVIDIA/NVML support)"
+    case "$PLATFORM" in
+        linux-*)
+            SUFFIX="-nogpu"
+            say "Variant: no-GPU build (no NVIDIA/NVML support)"
+            ;;
+        *)
+            # macOS has no local NVIDIA support, so there is only one archive.
+            say "Note: the macOS build has no local GPU monitoring; installing the standard archive"
+            ;;
+    esac
 fi
 
-TOP="muxito-${TAG}-linux-x86_64${SUFFIX}"
+TOP="muxito-${TAG}-${PLATFORM}${SUFFIX}"
 ARCHIVE="${TOP}.tar.gz"
 CHECKSUM_ASSET="${ARCHIVE}.sha256"
 BASE_URL="$REPO_URL/releases/download/$TAG"

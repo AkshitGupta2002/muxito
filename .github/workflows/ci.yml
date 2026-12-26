@@ -81,3 +81,74 @@ jobs:
           name: muxito-linux-x86_64
           path: target/release/muxito
           if-no-files-found: error
+
+  macos:
+    name: macOS (Apple Silicon, native)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Report the runner architecture
+        run: uname -m
+      # tmux is only needed by the integration tests; they skip themselves when
+      # it is missing, so a failed install does not fail the job.
+      - name: Install tmux
+        run: brew install tmux || true
+      - name: Clippy (Apple Silicon)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests (Apple Silicon, native)
+        run: cargo test --locked
+      - name: Tests (Apple Silicon, no-gpu build)
+        run: cargo test --locked --no-default-features
+      - name: Installer tests
+        run: sh tests/install_test.sh
+      - name: Release build (Apple Silicon)
+        run: cargo build --locked --release
+      - name: Compile check for Intel macOS
+        run: cargo check --locked --all-targets --target x86_64-apple-darwin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muxito-macos-arm64
+          path: target/release/muxito
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      # Windows support in 0.3.0 is remote-only: the Unix-only local collector
+      # and OpenSSH-multiplexing tests are compiled out, the shared engine, CLI,
+      # app and persistent-transport code is exercised.
+      - name: Tests
+        run: cargo test --locked
+      - name: Release build
+        run: cargo build --locked --release
+      - name: Binary info
+        run: |
+          Get-Item target/release/muxito.exe | Select-Object Name, Length
+          & target/release/muxito.exe --version
+      - name: PowerShell installer syntax check
+        shell: powershell
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1), [ref]$null, [ref]$errors)
+          if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Host $_ }; exit 1 }
+      - name: PowerShell installer tests (local archive mode, no network)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/install_ps1_test.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muxito-windows-x86_64
+          path: target/release/muxito.exe
+          if-no-files-found: error

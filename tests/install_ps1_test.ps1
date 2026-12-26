@@ -1,0 +1,133 @@
+#requires -Version 5.1
+<#
+Tests for install.ps1 on Windows.
+
+They build local release archives from target\release\muxito.exe and run the
+installer in "local archive" mode (-Archive/-Checksum), so no network, no
+published release and no administrator rights are needed.
+
+    cargo build --release
+    powershell -NoProfile -ExecutionPolicy Bypass -File tests\install_ps1_test.ps1
+#>
+$ErrorActionPreference = 'Stop'
+
+$root = Split-Path -Parent $PSScriptRoot
+$installer = Join-Path $root 'install.ps1'
+$exe = Join-Path $root 'target\release\muxito.exe'
+if (-not (Test-Path -LiteralPath $exe)) {
+    Write-Host "install_ps1_test: $exe not found; run: cargo build --release"
+    exit 1
+}
+$cargo = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml')
+$version = (($cargo | Select-String -Pattern '^version = "([^"]+)"$').Matches[0].Groups[1].Value)
+$tag = "v$version"
+$top = "muxito-$tag-windows-x86_64"
+
+$work = Join-Path $env:TEMP ("muxito-ps1-test-" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $work -Force | Out-Null
+
+$script:Passed = 0
+$script:Failed = 0
+
+function Invoke-Installer {
+    param([string[]]$Arguments)
+    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer @Arguments 2>&1 | Out-String
+    return @{ Code = $LASTEXITCODE; Output = $out }
+}
+
+function Check {
+    param([string]$Name, [bool]$Condition, [string]$Detail = '')
+    if ($Condition) {
+        Write-Host "ok   $Name"
+        $script:Passed++
+    } else {
+        Write-Host "FAIL $Name $Detail"
+        $script:Failed++
+    }
+}
+
+function New-TestArchive {
+    param([string]$ZipPath, [switch]$Traversal)
+    $stage = Join-Path $work ("stage-" + [Guid]::NewGuid().ToString('N'))
+    $dir = Join-Path $stage $top
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $dir 'muxito.exe')
+    'MIT' | Set-Content -LiteralPath (Join-Path $dir 'LICENSE')
+    'readme' | Set-Content -LiteralPath (Join-Path $dir 'README.md')
+    if ($Traversal) {
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [IO.Compression.ZipFile]::Open($ZipPath, 'Create')
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $dir 'muxito.exe'), "$top/muxito.exe")
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $dir 'LICENSE'), "$top/../evil.txt")
+        $zip.Dispose()
+    } else {
+        Compress-Archive -Path $dir -DestinationPath $ZipPath -Force
+    }
+    $hash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$hash  $(Split-Path -Leaf $ZipPath)" | Set-Content -LiteralPath "$ZipPath.sha256"
+}
+
+try {
+    # 1. help
+    $r = Invoke-Installer @('-Help')
+    Check 'help' ($r.Code -eq 0 -and $r.Output -match 'Usage:') $r.Output
+
+    # 2. fresh install from a local archive
+    $zip = Join-Path $work "$top.zip"
+    New-TestArchive -ZipPath $zip
+    $dest = Join-Path $work 'bin'
+    $r = Invoke-Installer @('-Archive', $zip, '-Checksum', "$zip.sha256", '-Dir', $dest)
+    Check 'fresh install exits 0' ($r.Code -eq 0) $r.Output
+    Check 'checksum and install reported' ($r.Output -match 'Verifying checksum\.\.\. OK' -and $r.Output -match 'Installing\.\.\. OK') $r.Output
+    $installed = Join-Path $dest 'muxito.exe'
+    $installedVersion = (& $installed --version | Out-String).Trim()
+    Check 'installed binary reports the version' ($installedVersion -eq "muxito $version") $installedVersion
+
+    # 3. update over an existing installation
+    $before = (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash
+    $r = Invoke-Installer @('-Version', $tag, '-Archive', $zip, '-Checksum', "$zip.sha256", '-Dir', $dest)
+    Check 'update exits 0' ($r.Code -eq 0) $r.Output
+
+    # 4. invalid checksum preserves the existing binary
+    $badZip = Join-Path $work "$top-bad.zip"
+    New-TestArchive -ZipPath $badZip
+    $lines = Get-Content -LiteralPath "$badZip.sha256"
+    $broken = '0' * 64 + $lines[0].Substring(64)
+    Set-Content -LiteralPath "$badZip.sha256" -Value $broken
+    $r = Invoke-Installer @('-Archive', $badZip, '-Checksum', "$badZip.sha256", '-Dir', $dest)
+    $after = (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash
+    Check 'bad checksum fails' ($r.Code -ne 0 -and $r.Output -match 'checksum mismatch') $r.Output
+    Check 'bad checksum keeps the existing binary' ($before -eq $after)
+
+    # 5. archive with a path traversal entry is refused
+    $evil = Join-Path $work "$top-evil.zip"
+    New-TestArchive -ZipPath $evil -Traversal
+    $evilDest = Join-Path $work 'evilbin'
+    $r = Invoke-Installer @('-Archive', $evil, '-Checksum', "$evil.sha256", '-Dir', $evilDest)
+    Check 'path traversal is refused' ($r.Code -ne 0 -and $r.Output -match 'parent directory reference') $r.Output
+    Check 'path traversal installs nothing' (-not (Test-Path -LiteralPath (Join-Path $evilDest 'muxito.exe')))
+
+    # 6. missing archive fails cleanly
+    $r = Invoke-Installer @('-Archive', (Join-Path $work 'nope.zip'), '-Checksum', "$zip.sha256", '-Dir', $dest)
+    Check 'missing archive fails' ($r.Code -ne 0) $r.Output
+
+    # 7. an unrelated muxito.exe is not overwritten
+    $other = Join-Path $work 'other'
+    New-Item -ItemType Directory -Path $other -Force | Out-Null
+    'not a binary' | Set-Content -LiteralPath (Join-Path $other 'muxito.exe')
+    $r = Invoke-Installer @('-Archive', $zip, '-Checksum', "$zip.sha256", '-Dir', $other)
+    $kept = Get-Content -LiteralPath (Join-Path $other 'muxito.exe') -Raw
+    Check 'unrelated file is refused' ($r.Code -ne 0 -and $r.Output -match 'refusing to replace') $r.Output
+    Check 'unrelated file is unchanged' ($kept -match 'not a binary')
+} finally {
+    if (Test-Path -LiteralPath $work) {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Host ''
+Write-Host "$script:Passed passed, $script:Failed failed"
+if ($script:Failed -ne 0) { exit 1 }
+exit 0
+
