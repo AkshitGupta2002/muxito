@@ -18,8 +18,11 @@ if (-not (Test-Path -LiteralPath $exe)) {
     Write-Host "install_ps1_test: $exe not found; run: cargo build --release"
     exit 1
 }
-$cargo = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml')
-$version = (($cargo | Select-String -Pattern '^version = "([^"]+)"$').Matches[0].Groups[1].Value)
+# Read Cargo.toml as an explicit array of lines, then pick the package
+# version line by regex, so a single matching line cannot turn into a scalar.
+$cargo = @(Get-Content -LiteralPath (Join-Path $root 'Cargo.toml'))
+$versionLine = @($cargo | Where-Object { $_ -match '^version = "([^"]+)"$' } | Select-Object -First 1)[0]
+$version = $versionLine -replace '^version = "([^"]+)"$', '$1'
 $tag = "v$version"
 $top = "muxito-$tag-windows-x86_64"
 
@@ -92,8 +95,11 @@ try {
     # 4. invalid checksum preserves the existing binary
     $badZip = Join-Path $work "$top-bad.zip"
     New-TestArchive -ZipPath $badZip
-    $lines = Get-Content -LiteralPath "$badZip.sha256"
-    $broken = '0' * 64 + $lines[0].Substring(64)
+    # A one-line checksum file comes back from Get-Content as a single string,
+    # not a one-element array, so indexing [0] would give a System.Char. Read
+    # the raw text (trimmed) and replace the hash part instead.
+    $checksumText = (Get-Content -LiteralPath "$badZip.sha256" -Raw).Trim()
+    $broken = '0' * 64 + $checksumText.Substring(64)
     Set-Content -LiteralPath "$badZip.sha256" -Value $broken
     $r = Invoke-Installer @('-Archive', $badZip, '-Checksum', "$badZip.sha256", '-Dir', $dest)
     $after = (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash

@@ -171,9 +171,20 @@ try {
     }
 
     # --- checksum -----------------------------------------------------------
+    # Get-Content returns a single string for a one-line file and an array for
+    # a multi-line file. Read the raw text and split the lines explicitly, so
+    # the result never depends on that scalar/array switch (PowerShell 5.1/7).
     $expected = ''
-    $firstLine = (Get-Content -LiteralPath $sumPath -TotalCount 1)
-    if ($firstLine) { $expected = ($firstLine -split '\s+')[0].ToLowerInvariant() }
+    $raw = Get-Content -LiteralPath $sumPath -Raw
+    if ($raw) {
+        foreach ($line in @($raw -split '\r?\n')) {
+            $trimmed = $line.Trim()
+            if ($trimmed) {
+                $expected = (@($trimmed -split '\s+'))[0].ToLowerInvariant()
+                break
+            }
+        }
+    }
     if ($expected -notmatch '^[0-9a-f]{64}$') {
         Fail "the checksum file $ChecksumName does not contain a SHA-256 hash"
     }
