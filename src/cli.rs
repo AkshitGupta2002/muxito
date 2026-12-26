@@ -442,13 +442,20 @@ impl Cli {
 mod tests {
     use super::*;
 
+    /// Whether this build can monitor the local machine (Linux, macOS). On
+    /// Windows (0.3.0) only remote hosts over SSH are supported.
+    const LOCAL_OK: bool = crate::collector::platform::LOCAL_SUPPORTED;
+
     fn parse(args: &[&str]) -> Cli {
         Cli::try_parse_from(args).expect("valid args")
     }
 
     #[test]
     fn defaults_match_documented_intervals() {
-        let cli = parse(&["muxito"]);
+        // A remote host is given so the defaults are checked on every
+        // platform; a bare `muxito` would select the local collector, which
+        // Windows does not support.
+        let cli = parse(&["muxito", "--host", "user@host"]);
         assert_eq!(cli.command, None);
         let s = cli.settings().unwrap();
         assert_eq!(s.interval_ms, 1000);
@@ -464,9 +471,16 @@ mod tests {
 
     #[test]
     fn interval_scales_gpu_and_topology_defaults() {
-        let s = parse(&["muxito", "--interval", "2000", "list"])
-            .settings()
-            .unwrap();
+        let s = parse(&[
+            "muxito",
+            "--interval",
+            "2000",
+            "--host",
+            "user@host",
+            "list",
+        ])
+        .settings()
+        .unwrap();
         assert_eq!(s.interval_ms, 2000);
         assert_eq!(s.topology_interval_ms, 10_000);
         assert_eq!(s.gpu_interval_ms, 4000);
@@ -499,11 +513,27 @@ mod tests {
 
     #[test]
     fn parses_global_options_anywhere() {
-        let cli = parse(&["muxito", "list", "--json", "--socket", "/tmp/x", "--no-gpu"]);
+        let cli = parse(&[
+            "muxito",
+            "list",
+            "--json",
+            "--host",
+            "user@host",
+            "--no-gpu",
+        ]);
         let s = cli.settings().unwrap();
         assert!(s.json);
         assert!(!s.enable_gpu);
-        assert_eq!(s.socket, Some(PathBuf::from("/tmp/x")));
+        assert_eq!(s.targets.len(), 1);
+        assert!(matches!(s.targets[0], HostTarget::Ssh { .. }));
+        // --socket only applies to the local host, which exists where local
+        // monitoring is supported.
+        if LOCAL_OK {
+            let cli = parse(&["muxito", "list", "--socket", "/tmp/x"]);
+            let s = cli.settings().unwrap();
+            assert_eq!(s.socket, Some(PathBuf::from("/tmp/x")));
+            assert_eq!(s.targets, vec![HostTarget::Local]);
+        }
     }
 
     #[test]
@@ -550,6 +580,8 @@ mod tests {
             "8192",
             "--silent-rss-mb",
             "2048",
+            "--host",
+            "user@host",
         ])
         .settings()
         .unwrap();
@@ -560,6 +592,7 @@ mod tests {
         assert_eq!(s.thresholds.silent_rss_bytes, 2048 * MIB);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn default_target_is_local() {
         assert_eq!(
@@ -643,20 +676,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn multiple_hosts_with_individual_ports_and_default_port() {
-        let s = parse(&[
-            "muxito",
-            "--hosts",
-            "localhost,workstation:2200,hpc",
-            "--port",
-            "2222",
-        ])
-        .settings()
-        .unwrap();
-        assert_eq!(s.targets.len(), 3);
-        assert_eq!(s.targets[0], HostTarget::Local);
-        match &s.targets[1] {
+    /// Checks that per-host `host:port` wins and `--port` fills in the rest.
+    /// Remote-only, so it runs on every platform.
+    fn assert_remote_ports(s: &Settings, base: usize) {
+        match &s.targets[base] {
             HostTarget::Ssh {
                 destination,
                 port,
@@ -669,7 +692,7 @@ mod tests {
             }
             other => panic!("unexpected target {other:?}"),
         }
-        match &s.targets[2] {
+        match &s.targets[base + 1] {
             HostTarget::Ssh {
                 destination,
                 port,
@@ -682,6 +705,38 @@ mod tests {
             }
             other => panic!("unexpected target {other:?}"),
         }
+    }
+
+    #[test]
+    fn multiple_hosts_with_individual_ports_and_default_port() {
+        let s = parse(&[
+            "muxito",
+            "--hosts",
+            "workstation:2200,hpc",
+            "--port",
+            "2222",
+        ])
+        .settings()
+        .unwrap();
+        assert_eq!(s.targets.len(), 2);
+        assert_remote_ports(&s, 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn localhost_in_host_list_uses_the_local_collector() {
+        let s = parse(&[
+            "muxito",
+            "--hosts",
+            "localhost,workstation:2200,hpc",
+            "--port",
+            "2222",
+        ])
+        .settings()
+        .unwrap();
+        assert_eq!(s.targets.len(), 3);
+        assert_eq!(s.targets[0], HostTarget::Local);
+        assert_remote_ports(&s, 1);
     }
 
     #[test]
@@ -698,10 +753,47 @@ mod tests {
         .settings()
         .unwrap();
         assert_eq!(s.targets.len(), 2);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn duplicate_localhost_entries_collapse_to_one_local_target() {
         let s = parse(&["muxito", "--hosts", "localhost,localhost"])
             .settings()
             .unwrap();
         assert_eq!(s.targets, vec![HostTarget::Local]);
+    }
+
+    /// Windows (0.3.0) is remote-only: every invocation that selects the local
+    /// host must be refused with an actionable error, while remote targets
+    /// keep working.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn local_targets_are_refused_with_guidance() {
+        for args in [
+            vec!["muxito"],
+            vec!["muxito", "list"],
+            vec!["muxito", "all"],
+            vec!["muxito", "--hosts", "localhost,workstation"],
+            vec!["muxito", "--hosts", "localhost"],
+        ] {
+            let err = parse(&args).settings().unwrap_err();
+            assert!(
+                err.contains("local monitoring is not supported"),
+                "{args:?}: {err}"
+            );
+            assert!(
+                err.contains("--host user@server.example.com"),
+                "{args:?}: {err}"
+            );
+        }
+        // Remote-only invocations are unaffected on the same platform.
+        let s = parse(&["muxito", "--host", "user@server.example.com"])
+            .settings()
+            .unwrap();
+        assert!(matches!(s.targets.as_slice(), [HostTarget::Ssh { .. }]));
+        let s = parse(&["muxito", "--hosts", "a,b"]).settings().unwrap();
+        assert_eq!(s.targets.len(), 2);
     }
 
     #[test]

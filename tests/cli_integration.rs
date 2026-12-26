@@ -5,6 +5,9 @@
 //! the user's own tmux sessions are never touched. Tests that need `tmux`
 //! skip gracefully when it is not installed.
 
+// Local monitoring (and with it a local tmux server) only exists on Linux and
+// macOS; on Windows muxito is remote-only, so these tests are compiled out there.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};

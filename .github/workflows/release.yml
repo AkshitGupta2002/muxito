@@ -34,13 +34,15 @@ jobs:
             args: "--no-default-features"
             bin: target/release/muxito
             kind: tar
+          # Current standard macOS runners are Apple Silicon (macos-15); the
+          # Intel binary is cross-compiled with the x86_64-apple-darwin target.
           - platform: macos-arm64
-            runner: macos-14
+            runner: macos-15
             args: ""
             bin: target/release/muxito
             kind: tar
           - platform: macos-x86_64
-            runner: macos-14
+            runner: macos-15
             args: "--target x86_64-apple-darwin"
             target: x86_64-apple-darwin
             bin: target/x86_64-apple-darwin/release/muxito
