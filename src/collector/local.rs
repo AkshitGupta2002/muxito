@@ -107,10 +107,40 @@ impl LocalCollector {
         }
     }
 
+    /// Snapshot reported on platforms without a local collector backend
+    /// (Windows in 0.3.0): no metrics are fabricated, the reason is stated in
+    /// `warnings`, and no tmux or GPU subprocess is started.
+    fn unsupported_snapshot(host: &HostInfo, ts: u64) -> Snapshot {
+        Snapshot {
+            host_key: "local".to_string(),
+            host_label: host.hostname.clone(),
+            is_remote: false,
+            hosts: vec![HostEntry {
+                key: "local".to_string(),
+                label: host.hostname.clone(),
+                destination: None,
+                error: None,
+                sample_ts_ms: ts,
+                is_remote: false,
+            }],
+            host: host.clone(),
+            gpu: GpuState::Disabled,
+            sample_ts_ms: ts,
+            warnings: vec![
+                "local monitoring is not supported on this platform; monitor a Linux host over SSH instead"
+                    .to_string(),
+            ],
+            ..Default::default()
+        }
+    }
+
     /// Take one coherent monitoring sample.
     pub fn sample(&mut self) -> Snapshot {
         let now = Instant::now();
         let ts = now_ms();
+        if !platform::LOCAL_SUPPORTED {
+            return Self::unsupported_snapshot(&self.host, ts);
+        }
 
         // 1. tmux topology (cached; refreshed on its own interval).
         if Self::due(self.last_topology, now, self.cfg.topology_interval_ms) {
@@ -250,7 +280,7 @@ impl crate::collector::Collector for LocalCollector {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use crate::collector::Collector;
@@ -315,5 +345,41 @@ mod tests {
         assert_eq!(c.topology_interval_ms, 5000);
         assert_eq!(c.gpu_interval_ms, 2000);
         assert!(c.enable_gpu);
+    }
+}
+
+/// Platforms without a local collector backend (Windows in 0.3.0).
+#[cfg(all(test, not(any(target_os = "linux", target_os = "macos"))))]
+mod unsupported_tests {
+    use super::*;
+    use crate::collector::Collector;
+
+    #[test]
+    fn local_collector_reports_unsupported_without_fabricating_metrics() {
+        let mut collector = LocalCollector::new(CollectorConfig::default());
+        let snap = collector.sample();
+        assert!(snap.sessions.is_empty());
+        assert!(snap.panes.is_empty());
+        assert!(snap.windows.is_empty());
+        assert_eq!(snap.process_snapshot_count, 0);
+        assert_eq!(snap.excluded_processes, 0);
+        assert_eq!(snap.unattributed_processes, 0);
+        assert!(snap.host_metrics.cpu_pct.is_none());
+        assert!(snap.host_metrics.cpu_per_core.is_empty());
+        assert_eq!(snap.host_metrics.mem_total_kb, 0);
+        assert!(matches!(snap.gpu, GpuState::Disabled));
+        assert!(
+            snap.warnings
+                .iter()
+                .any(|w| w.contains("local monitoring is not supported")),
+            "warnings: {:?}",
+            snap.warnings
+        );
+        // The trait entry point behaves the same.
+        let through_trait = Collector::sample(&mut collector);
+        assert!(through_trait
+            .warnings
+            .iter()
+            .any(|w| w.contains("local monitoring is not supported")));
     }
 }
