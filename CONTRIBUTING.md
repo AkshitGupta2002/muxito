@@ -38,12 +38,15 @@ src/
   app.rs                 interactive state machine, worker threads, input
   format.rs, sanitize.rs formatting helpers and terminal-output sanitization
   collector/
-    local.rs             LocalCollector: one cycle from /proc + tmux + GPU
-    procfs.rs            /proc readers (stat, meminfo, loadavg, global cpu)
+    local.rs             LocalCollector: one cycle from the platform + tmux + GPU
+    platform.rs          normalized process/host records and per-target dispatch
+    linux.rs             /proc backend (cfg target_os = "linux")
+    macos.rs             libproc/sysctl backend (cfg target_os = "macos")
     tmux.rs              read-only tmux client (list-*, capture-pane)
     gpu.rs               NVML sampler (optional feature `gpu`)
     ssh.rs               SSH transport, remote script, SshCollector
     payload.rs           parser for the remote collector payload
+    ssh_persistent.rs    persistent one-session transport (Windows SSH reuse)
   engine/
     attribution.rs       process -> nearest pane root
     aggregation.rs       per-pane, per-session and combined totals
@@ -52,11 +55,13 @@ src/
   ui/                    ratatui rendering: overview, grid, inspector, theme
 tests/                   CLI and SSH integration tests (isolated tmux servers)
 tests/install_test.sh    tests for install.sh (fake GitHub release mirror)
+tests/install_ps1_test.ps1  tests for install.ps1 (Windows, local archive mode)
 tests/installer/         fake curl/uname used by the installer tests
 examples/bench_synthetic.rs  synthetic engine benchmark
 benchmarks/              release-binary measurement script
 docs/                    user and developer documentation
-install.sh               one-command binary installer (POSIX sh)
+install.sh               one-command binary installer (Linux/macOS, POSIX sh)
+install.ps1              one-command binary installer (Windows, PowerShell 5.1+)
 ```
 
 ## Build, format, lint, test
@@ -81,7 +86,15 @@ cargo run --release --example bench_synthetic   # engine cost per cycle
 sh benchmarks/measure.sh                        # release binary on 5 sessions
 sh docs/assets/capture-text.sh                  # regenerate docs/assets/*.txt
 sh tests/install_test.sh                        # installer tests (needs a release build)
+cargo check --locked --all-targets --target x86_64-pc-windows-msvc   # cross-check
+cargo check --locked --all-targets --target aarch64-apple-darwin     # cross-check
 ```
+
+Platform code is gated with `cfg(target_os = ...)` / `cfg(unix)`. Keep every
+platform compiling (the `cargo check --target ...` lines above) and run the
+tests on the real operating system — CI does that on Linux, macOS and
+Windows. On Windows, `powershell -NoProfile -ExecutionPolicy Bypass -File
+tests\install_ps1_test.ps1` exercises the PowerShell installer offline.
 
 ## Tests
 

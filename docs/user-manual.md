@@ -29,9 +29,11 @@ Related documents: [installation](installation.md),
 
 ## 1. Installation
 
-You need Linux (WSL 2 works) and tmux. You do **not** need root, a
-configuration file, a background service, or — for the normal installation —
-Rust or Cargo.
+Supported: Linux x86_64 (WSL 2 included), macOS 11+ (Apple Silicon and
+Intel) and Windows 10/11 x86_64. Linux and macOS monitor the local machine
+and remote Linux hosts; **Windows 0.3.0 monitors remote Linux hosts over
+SSH only**. You do **not** need root, a configuration file, a background
+service, or — for the normal installation — Rust or Cargo.
 
 Install the prebuilt binary with one command:
 
@@ -50,10 +52,22 @@ curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install
   | sh -s -- --version v0.2.0 --no-gpu
 ```
 
-Running the same command again updates muxito. To remove it:
-`rm ~/.local/bin/muxito`. If `~/.local/bin` is not on your `PATH`, the
-installer prints the line to add to your shell profile; it does not edit the
-file itself.
+On **Windows** install with PowerShell instead (no administrator rights):
+
+```powershell
+irm https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.ps1 | iex
+```
+
+That installs `muxito.exe` into `%LOCALAPPDATA%\Programs\muxito`; `-Version`,
+`-Dir`, `-AddToPath` and `-Help` work like their Unix counterparts. On
+Windows run muxito with a remote host, for example
+`muxito --host user@server.example.com`; local monitoring is not supported
+there and muxito says so if you start it without a host.
+
+Running the same command again updates muxito. To remove it on Unix:
+`rm ~/.local/bin/muxito`; on Windows delete `muxito.exe` from the install
+directory. If `~/.local/bin` is not on your `PATH`, the installer prints the
+line to add to your shell profile; it does not edit the file itself.
 
 **Build from source** (only if you prefer Cargo; Rust 1.85 or newer):
 
@@ -77,7 +91,7 @@ archive downloads and platform notes are in
 Check the installation:
 
 ```bash
-muxito --version     # muxito 0.2.0
+muxito --version     # muxito 0.3.0
 muxito --help
 ```
 

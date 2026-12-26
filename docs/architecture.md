@@ -26,7 +26,12 @@ src/
 │   ├── tmux.rs             TmuxClient: list-sessions/windows/panes, capture-pane, -V
 │   ├── gpu.rs              optional NVML sampler (feature `gpu`) with graceful fallback
 │   ├── payload.rs          parser for the remote collector payload (#session/#proc/...)
-│   └── ssh.rs              SshTarget (OpenSSH multiplexing), SshCollector, embedded remote script
+│   ├── platform.rs         normalized process/host records, CPU deltas, backend dispatch
+│   ├── linux.rs            /proc backend (cfg target_os = "linux")
+│   ├── macos.rs            libproc/sysctl backend (cfg target_os = "macos")
+│   ├── ssh.rs              SshTarget, SshCollector, embedded remote script
+│   └── ssh_persistent.rs   one-session framed transport for platforms without
+│                           OpenSSH multiplexing (Windows)
 ├── engine/
 │   ├── mod.rs              pure, I/O-free logic
 │   ├── attribution.rs      PID -> pane attribution (nearest pane root, exclusions)
@@ -187,6 +192,39 @@ disables raw mode. `Terminal::clear` is deliberately not called: it queries the
 cursor position, which some terminals and pseudo-terminals do not answer
 (`script`, minimal consoles); the alternate screen is already cleared and the
 first draw paints every cell.
+
+## Platform layer
+
+Local collection goes through `collector::platform`, which defines the
+normalized records (`ProcInfo` with `cpu_ticks` in units of `ticks_per_sec`
+and `rss_bytes` in bytes, `CpuTimes`, `MemInfo`, `HostFacts`, `HostSample`)
+and the CPU-difference helpers. Each target has one backend, selected with
+`cfg`:
+
+| Target | Backend | CPU time unit | RSS source |
+| --- | --- | --- | --- |
+| Linux | `linux.rs` (`/proc`) | clock ticks (`sysconf(_SC_CLK_TCK)`) | `rss` pages × page size |
+| macOS | `macos.rs` (libproc, sysctl) | nanoseconds | `pti_resident_size` |
+| Windows | none (`LOCAL_SUPPORTED = false`) | — | — |
+
+The engine (`build_metrics`, attribution, aggregation), the remote payload
+parser (which converts remote pages and ticks into the same normalized
+records) and the benchmark all consume `ProcInfo` unchanged. On a platform
+without a backend the CLI refuses local targets.
+
+Host CPU is normalized to "percent of one logical core, summed over all
+logical cores" (`platform::host_cpu_pct`), matching per-process CPU; the UI
+and reports divide by the core count for the average shown in the header.
+
+GPU monitoring is Linux-only at the dependency level: `nvml-wrapper` is
+declared for `cfg(target_os = "linux")` and the GPU sampler reports
+`Unavailable("local GPU monitoring is only supported on Linux")` elsewhere.
+Remote GPU data always comes from the remote host's `nvidia-smi`.
+
+SSH transport: Unix uses OpenSSH multiplexing (`ControlMaster` /
+`ControlPath`); Windows uses `ssh_persistent` (one `ssh` process per host
+speaking a line-framed `run`/`cap`/`ping`/`quit` protocol) — see
+[ssh-architecture.md](ssh-architecture.md).
 
 ## Data model notes
 

@@ -5,12 +5,29 @@
 # a local muxito binary and served by tests/installer/fake-curl, so they need
 # no network access and never touch the real installation.
 #
+# Runs on Linux and macOS: the checksum helper uses sha256sum when available
+# and falls back to shasum (Perl), which macOS ships instead.
+#
 #   cargo build --locked --release
 #   sh tests/install_test.sh
 
 set -u
 
 ORIG_PATH=$PATH
+
+# Write `<file>.sha256` in the published format (`<hex>  <name>`), using
+# sha256sum when available and shasum -a 256 otherwise (macOS).
+sha256_hex() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{ print $1 }'
+    else
+        shasum -a 256 "$1" | awk '{ print $1 }'
+    fi
+}
+
+write_sha_file() {
+    printf '%s  %s\n' "$(sha256_hex "$1")" "$(basename "$1")" > "$1.sha256"
+}
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 INSTALLER="$ROOT/install.sh"
@@ -53,7 +70,7 @@ make_archive() {
     printf 'install\n' > "$stage/INSTALL.txt"
     mkdir -p "$mdir/downloads/$tag"
     tar -C "$WORK/stage" -czf "$mdir/downloads/$tag/$top.tar.gz" "$top"
-    (cd "$mdir/downloads/$tag" && sha256sum "$top.tar.gz" > "$top.tar.gz.sha256")
+    write_sha_file "$mdir/downloads/$tag/$top.tar.gz"
 }
 
 MIRROR_BASE="$WORK/mirror-base"
@@ -336,7 +353,7 @@ make_simple_archive() {
     printf '%s' "$content" > "$stage/$top/$member"
     mkdir -p "$mdir/downloads/$tag"
     tar -C "$stage" -czf "$mdir/downloads/$tag/$top.tar.gz" "$top"
-    (cd "$mdir/downloads/$tag" && sha256sum "$top.tar.gz" > "$top.tar.gz.sha256")
+    write_sha_file "$mdir/downloads/$tag/$top.tar.gz"
 }
 
 # --- checksum mismatch (published hash does not match) --------------------
@@ -505,7 +522,7 @@ printf 'x' > "$stage/$top/escape"
 mkdir -p "$CASE/mirror/downloads/v9.9.9"
 tar -C "$stage" -czf "$CASE/mirror/downloads/v9.9.9/$top.tar.gz" \
     --transform "s,^$top/escape$,${top}/../escape," "$top/muxito" "$top/escape" 2>/dev/null
-(cd "$CASE/mirror/downloads/v9.9.9" && sha256sum "$top.tar.gz" > "$top.tar.gz.sha256")
+(cd "$CASE/mirror/downloads/v9.9.9" && write_sha_file "$top.tar.gz")
 run_installer --version v9.9.9 --dir "$CASE/out"
 expect_rc 1
 expect_err "refusing to extract"
