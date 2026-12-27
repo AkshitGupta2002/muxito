@@ -53,7 +53,9 @@ src/
     activity.rs          deterministic activity indicators
     history.rs           bounded history, events, timeline
   ui/                    ratatui rendering: overview, grid, inspector, theme
-tests/                   CLI and SSH integration tests (isolated tmux servers)
+tests/                   integration tests (CLI, SSH, askpass, live SSH)
+tests/ssh_live_test.sh   live SSH tests: throw-away SSH server + real OpenSSH
+tests/support/           the paramiko test server used by tests/ssh_live.rs
 tests/install_test.sh    tests for install.sh (fake GitHub release mirror)
 tests/install_ps1_test.ps1  tests for install.ps1 (Windows, local archive mode)
 tests/installer/         fake curl/uname used by the installer tests
@@ -86,6 +88,7 @@ cargo run --release --example bench_synthetic   # engine cost per cycle
 sh benchmarks/measure.sh                        # release binary on 5 sessions
 sh docs/assets/capture-text.sh                  # regenerate docs/assets/*.txt
 sh tests/install_test.sh                        # installer tests (needs a release build)
+sh tests/ssh_live_test.sh                       # live SSH: real ssh + throw-away server (needs python3-paramiko)
 cargo check --locked --all-targets --target x86_64-pc-windows-msvc   # cross-check
 cargo check --locked --all-targets --target aarch64-apple-darwin     # cross-check
 ```

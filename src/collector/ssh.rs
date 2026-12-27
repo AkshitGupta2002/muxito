@@ -249,6 +249,13 @@ pub struct SshTarget {
     /// multiplexing, i.e. native Windows).
     #[cfg(not(unix))]
     session: Arc<Mutex<Option<PersistentTransport>>>,
+    /// Why the session could not be established, if it could not.
+    ///
+    /// Kept so later requests report the original connection failure (for
+    /// example OpenSSH's "Permission denied" with its exit status) instead of
+    /// a secondary "no ssh session yet" message that hides it.
+    #[cfg(not(unix))]
+    connect_error: Arc<Mutex<Option<String>>>,
 }
 
 impl SshTarget {
@@ -273,6 +280,7 @@ impl SshTarget {
                 tag,
                 display,
                 session: Arc::new(Mutex::new(None)),
+                connect_error: Arc::new(Mutex::new(None)),
             }
         }
     }
@@ -488,12 +496,25 @@ impl SshTarget {
 
     fn transport(&self) -> Result<PersistentTransport, String> {
         let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clone().ok_or_else(|| {
-            format!(
-                "no ssh session to {} yet; establish it with ensure_master first",
-                self.display
-            )
-        })
+        if let Some(t) = guard.as_ref() {
+            return Ok(t.clone());
+        }
+        // No session: repeat the original connection failure when there is one,
+        // so the host error in the dashboard, CLI and JSON is the real reason
+        // (authentication refused, host key, refused port, ...) and not a
+        // secondary "establish it with ensure_master first".
+        let reason = self
+            .connect_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Err(missing_session_error(&self.display, reason.as_deref()))
+    }
+
+    /// Remember (or clear) why the session could not be established.
+    fn set_connect_error(&self, error: Option<String>) {
+        let mut guard = self.connect_error.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = error;
     }
 
     /// Establish the persistent authenticated session for this target.
@@ -506,18 +527,30 @@ impl SshTarget {
             let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.as_ref() {
                 if existing.ping(Duration::from_secs(30)).is_ok() {
+                    self.set_connect_error(None);
                     return Ok(());
                 }
             }
         }
         let args = self.session_args();
-        let transport = PersistentTransport::connect(&ssh_program(), &args, &self.display)?;
+        let transport = match PersistentTransport::connect(&ssh_program(), &args, &self.display) {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = format!("ssh connection to {} failed: {e}", self.display);
+                self.set_connect_error(Some(msg.clone()));
+                return Err(msg);
+            }
+        };
         // The first exchange may wait for an interactive password prompt.
-        transport
-            .ping(Duration::from_secs(120))
-            .map_err(|e| format!("ssh connection to {} failed: {e}", self.display))?;
+        if let Err(e) = transport.ping(Duration::from_secs(120)) {
+            let msg = format!("ssh connection to {} failed: {e}", self.display);
+            transport.close();
+            self.set_connect_error(Some(msg.clone()));
+            return Err(msg);
+        }
         let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(transport);
+        self.set_connect_error(None);
         Ok(())
     }
 
@@ -544,6 +577,20 @@ impl SshTarget {
         let scrollback = scrollback.min(crate::collector::tmux::MAX_SCROLLBACK);
         let transport = self.transport()?;
         transport.capture(raw, scrollback, Duration::from_secs(5))
+    }
+}
+
+/// Error text for a request when there is no persistent session.
+///
+/// The original connection error wins: it says why the session could not be
+/// established (OpenSSH exit status and diagnostics), which is what the
+/// dashboard, CLI and JSON have to show. Only when there is no such error (the
+/// session was never established) does the generic message appear.
+#[cfg(any(not(unix), test))]
+fn missing_session_error(display: &str, connect_error: Option<&str>) -> String {
+    match connect_error {
+        Some(err) => err.to_string(),
+        None => format!("no ssh session to {display} yet"),
     }
 }
 
@@ -1117,5 +1164,22 @@ mod tests {
         let second = c.sample();
         assert!(second.hosts[0].error.is_some());
         assert_eq!(c.failures, 1);
+    }
+
+    #[test]
+    fn the_original_connection_error_is_kept_for_later_requests() {
+        // The first failure explains itself; later requests must not replace it
+        // with a secondary "no session yet" message.
+        let original =
+            "ssh connection to u@hpc failed: ssh connection to u@hpc closed (exit status 255): \
+             u@hpc: Permission denied (password,publickey).";
+        let err = missing_session_error("u@hpc", Some(original));
+        assert_eq!(err, original);
+        assert!(!err.contains("no ssh session"));
+        // No recorded failure: the generic message is all that is known.
+        assert_eq!(
+            missing_session_error("u@hpc", None),
+            "no ssh session to u@hpc yet"
+        );
     }
 }

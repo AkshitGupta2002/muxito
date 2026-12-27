@@ -143,11 +143,44 @@ fn gpu_summary(gpu: &GpuState) -> String {
     }
 }
 
+/// Message for the empty-session case of the one-shot reports.
+///
+/// A host that never answered (no sample yet) is not an empty workstation;
+/// its connection error follows in the warnings.
+fn no_sessions_line(snap: &Snapshot) -> String {
+    if snap.sample_ts_ms == 0 {
+        "No sample received yet.".to_string()
+    } else {
+        format!(
+            "No tmux sessions on {} (socket: {}).",
+            snap.host.hostname, snap.host.tmux_socket
+        )
+    }
+}
+
 /// Host summary lines shared by `all` and `tree`.
 pub fn host_lines(snap: &Snapshot) -> Vec<String> {
     let h = &snap.host;
     let m = &snap.host_metrics;
     let gb = |kb: u64| fmt_bytes_long(kb * 1024);
+    // No sample yet: report the metrics as unavailable instead of zeros.
+    let metrics_line = if snap.sample_ts_ms == 0 {
+        "HOST CPU N/A - load N/A - RAM N/A - SWAP N/A".to_string()
+    } else {
+        format!(
+            "HOST CPU {} - load {:.2} {:.2} {:.2} - RAM {} used / {} total - SWAP {} / {}",
+            m.cpu_pct
+                .map(|v| format!("{:.0}%", v / (h.cpu_count.max(1) as f32)))
+                .unwrap_or_else(|| "N/A".to_string()),
+            m.load1,
+            m.load5,
+            m.load15,
+            gb(m.mem_used_kb),
+            gb(m.mem_total_kb),
+            gb(m.swap_used_kb),
+            gb(m.swap_total_kb),
+        )
+    };
     let mut lines = vec![
         format!(
             "HOST {} - {} - kernel {} - {} logical CPUs - tmux {} (socket: {})",
@@ -162,19 +195,7 @@ pub fn host_lines(snap: &Snapshot) -> Vec<String> {
             h.tmux_version.as_deref().unwrap_or("not found"),
             h.tmux_socket,
         ),
-        format!(
-            "HOST CPU {} - load {:.2} {:.2} {:.2} - RAM {} used / {} total - SWAP {} / {}",
-            m.cpu_pct
-                .map(|v| format!("{:.0}%", v / (h.cpu_count.max(1) as f32)))
-                .unwrap_or_else(|| "N/A".to_string()),
-            m.load1,
-            m.load5,
-            m.load15,
-            gb(m.mem_used_kb),
-            gb(m.mem_total_kb),
-            gb(m.swap_used_kb),
-            gb(m.swap_total_kb),
-        ),
+        metrics_line,
         format!("GPU: {}", gpu_summary(&snap.gpu)),
     ];
     if snap.hosts.len() > 1 {
@@ -248,10 +269,7 @@ pub fn print_list(snap: &Snapshot, json_out: bool) {
         return;
     }
     if snap.sessions.is_empty() {
-        println!(
-            "No tmux sessions on {} (socket: {}).",
-            snap.host.hostname, snap.host.tmux_socket
-        );
+        println!("{}", no_sessions_line(snap));
         for w in &snap.warnings {
             println!("warning: {w}");
         }
@@ -287,10 +305,7 @@ pub fn print_all(snap: &Snapshot, json_out: bool) {
     println!("{}", combined_line(snap));
     println!();
     if snap.sessions.is_empty() {
-        println!(
-            "No tmux sessions on {} (socket: {}).",
-            snap.host.hostname, snap.host.tmux_socket
-        );
+        println!("{}", no_sessions_line(snap));
     } else {
         println!("{}", session_table_header());
         for s in &snap.sessions {
@@ -532,10 +547,7 @@ pub fn print_tree(snap: &Snapshot, json_out: bool) {
     }
     println!();
     if snap.sessions.is_empty() {
-        println!(
-            "No tmux sessions on {} (socket: {}).",
-            snap.host.hostname, snap.host.tmux_socket
-        );
+        println!("{}", no_sessions_line(snap));
         return;
     }
     for s in &snap.sessions {

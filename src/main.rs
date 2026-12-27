@@ -23,6 +23,12 @@ use muxito::{app, report};
 const ONE_SHOT_SAMPLE_GAP_MS: u64 = 350;
 
 fn main() -> ExitCode {
+    // OpenSSH starts this executable as its askpass helper (SSH_ASKPASS) when
+    // the persistent SSH transport needs a password, a key passphrase or a
+    // host-key confirmation. That invocation carries no muxito arguments.
+    if muxito::askpass::active() {
+        return ExitCode::from(muxito::askpass::run() as u8);
+    }
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,

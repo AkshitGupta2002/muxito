@@ -386,10 +386,35 @@ impl App {
         self.pinned.iter().any(|p| p == session_id)
     }
 
+    /// Age of the newest successful sample, or `None` when no sample has been
+    /// received yet.
+    ///
+    /// `sample_ts_ms == 0` means "nothing collected" (a fresh error snapshot
+    /// from a host that never answered), not "collected at the Unix epoch": the
+    /// age must never be computed from it.
     pub fn snapshot_age_ms(&self) -> Option<u64> {
         self.snapshot
             .as_ref()
+            .filter(|s| s.sample_ts_ms > 0)
             .map(|s| now_ms().saturating_sub(s.sample_ts_ms))
+    }
+
+    /// True once at least one successful sample has arrived.
+    pub fn has_sample(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.sample_ts_ms > 0)
+            .unwrap_or(false)
+    }
+
+    /// First connection error reported by a host, if any.
+    ///
+    /// This is the collector's original error message (for SSH: the OpenSSH
+    /// exit status and its diagnostics), kept in the host entries and in the
+    /// warnings of the snapshot.
+    pub fn connection_error(&self) -> Option<String> {
+        let snap = self.snapshot.as_ref()?;
+        snap.hosts.iter().find_map(|h| h.error.clone())
     }
 
     /// True when more than one host is being monitored.

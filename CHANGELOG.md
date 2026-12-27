@@ -4,6 +4,49 @@ All notable changes to muxito are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Windows SSH authentication**: the persistent transport kept `ssh`'s stdin
+  and stdout for its protocol, so OpenSSH could not prompt. Measured with both
+  Windows clients against a local SSH server that asks for a password:
+  `C:\Windows\System32\OpenSSH\ssh.exe` (9.5p2) blocked on a console prompt
+  that was never shown, and the Git/MSYS2 `ssh` (10.6p1) sent an empty
+  password ("Permission denied"), which the transport reported as "ssh
+  connection closed". The transport now points `SSH_ASKPASS` at muxito itself
+  with `SSH_ASKPASS_REQUIRE=force`; the new askpass mode (`src/askpass.rs`)
+  asks on the user's terminal with echo off (CONIN$/CONOUT$ on Windows,
+  `/dev/tty` on Unix) and prints only the answer to the pipe OpenSSH reads.
+  Passwords, key passphrases and the host-key confirmation question all go
+  through it; host-key verification is unchanged, credentials are never
+  stored, logged or passed on a command line.
+- **Windows SSH command quoting**: the remote loop was passed as
+  `sh -c <loop>` (three arguments). OpenSSH joins remote command arguments
+  with spaces and the remote shell reparses them, so `sh -c set -f` ran first
+  (printing shell variables into the protocol stream) and the loop ran in the
+  login shell without `set -f`. The loop is now sent as one shell-quoted
+  argument `sh -c '<loop>'`.
+- **SSH diagnostics**: the child's stderr is piped to a reader thread with a
+  bounded, sanitized tail instead of being discarded; failures now report the
+  OpenSSH exit status and message, e.g. `ssh connection to u@h closed (exit
+  status 255): u@h: Permission denied (password,publickey).`.
+- **Failed-connection presentation**: a host that never answered is shown as
+  "No sample received" together with the connection error (header, overview,
+  grid, inspector, one-shot reports); no age is computed from the Unix epoch,
+  metrics are N/A instead of zero and an unreachable host no longer looks like
+  an empty workstation. The original connection error is kept for later
+  requests instead of the secondary "no ssh session yet; establish it with
+  ensure_master first" message.
+
+### Added
+
+- `tests/ssh_live.rs` + `tests/ssh_live_test.sh` (+ `tests/support/ssh_test_server.py`):
+  live SSH tests with the real OpenSSH client against a throw-away local SSH
+  server (password, key, key passphrase, custom port, host-key verification,
+  rejected password, connection reuse, pane capture).
+- `tests/askpass_cli.rs`: the askpass helper mode of the binary.
+
 ## [0.3.0-rc.1] - 2026-12-27
 
 Release candidate for 0.3.0, published as a **GitHub pre-release** for manual
