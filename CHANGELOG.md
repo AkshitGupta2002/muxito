@@ -95,6 +95,12 @@ installers for every supported platform.
   test now expects the real value for an out-of-range sub-second input
   (10 s + 2_500_000 µs is 10 s and 500_000 µs, not 10 s flat) and new tests
   cover processes started in the same second.
+- macOS CI, SSH integration tests: the assertions that need remote process
+  data (process counts, RSS, GPU attribution) are compiled for Linux only,
+  because the fake `ssh` runs the remote collector script on the machine under
+  test and that script reads Linux `/proc`. Session discovery, id namespacing,
+  previews, the SSH command line and the control-socket cleanup still run on
+  macOS.
 
 ### Known limitations
 
