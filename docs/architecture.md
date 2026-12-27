@@ -28,7 +28,7 @@ src/
 │   ├── payload.rs          parser for the remote collector payload (#session/#proc/...)
 │   ├── platform.rs         normalized process/host records, CPU deltas, backend dispatch
 │   ├── linux.rs            /proc backend (cfg target_os = "linux")
-│   ├── macos.rs            libproc/sysctl backend (cfg target_os = "macos")
+│   ├── macos.rs            libproc/Mach/sysctl backend (cfg target_os = "macos")
 │   ├── ssh.rs              SshTarget, SshCollector, embedded remote script
 │   └── ssh_persistent.rs   one-session framed transport for platforms without
 │                           OpenSSH multiplexing (Windows)
@@ -204,8 +204,22 @@ and the CPU-difference helpers. Each target has one backend, selected with
 | Target | Backend | CPU time unit | RSS source |
 | --- | --- | --- | --- |
 | Linux | `linux.rs` (`/proc`) | clock ticks (`sysconf(_SC_CLK_TCK)`) | `rss` pages × page size |
-| macOS | `macos.rs` (libproc, sysctl) | nanoseconds | `pti_resident_size` |
+| macOS | `macos.rs` (libproc, Mach, sysctl) | nanoseconds | `pti_resident_size` |
 | Windows | none (`LOCAL_SUPPORTED = false`) | — | — |
+
+On macOS the host CPU counters come from Mach (`host_statistics` with
+`HOST_CPU_LOAD_INFO` for the aggregate, `host_processor_info` with
+`PROCESSOR_CPU_LOAD_INFO` for the cores), not from `sysctl(KERN_CPTIME)`:
+Apple Silicon does not return the `long[CPUSTATES]` layout of `kern.cp_time`
+that the BSD sysctl implies. The kernel computes those counters on demand from
+the scheduler's periodic processor-usage recount, in 10 ms ticks carried as
+32-bit `natural_t` values, so they advance about once a second; a sample that
+does not cross a recount has a zero delta and is reported as unknown rather
+than as 0 %. Because the counters are 32-bit they are accumulated per state
+with `wrapping_sub` into monotonic `u64` pairs (`CpuAccumulator`), which keeps
+the engine's `saturating_sub` deltas correct across a rollover and a changed
+processor count. `sysctl` remains in use for memory (`hw.memsize`,
+`hw.pagesize`, `vm.page_*`, `vm.swapusage`) and host facts.
 
 The engine (`build_metrics`, attribution, aggregation), the remote payload
 parser (which converts remote pages and ticks into the same normalized

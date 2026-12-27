@@ -92,8 +92,12 @@ try {
     $r = Invoke-Installer @('-Version', $tag, '-Archive', $zip, '-Checksum', "$zip.sha256", '-Dir', $dest)
     Check 'update exits 0' ($r.Code -eq 0) $r.Output
 
-    # 4. invalid checksum preserves the existing binary
-    $badZip = Join-Path $work "$top-bad.zip"
+    # 4. invalid checksum preserves the existing binary. The archive keeps the
+    # canonical release file name in its own directory: install.ps1 derives the
+    # release tag from it, so the run must reach the checksum verification.
+    $badDir = Join-Path $work 'bad'
+    New-Item -ItemType Directory -Path $badDir -Force | Out-Null
+    $badZip = Join-Path $badDir "$top.zip"
     New-TestArchive -ZipPath $badZip
     # A one-line checksum file comes back from Get-Content as a single string,
     # not a one-element array, so indexing [0] would give a System.Char. Read
@@ -106,17 +110,22 @@ try {
     Check 'bad checksum fails' ($r.Code -ne 0 -and $r.Output -match 'checksum mismatch') $r.Output
     Check 'bad checksum keeps the existing binary' ($before -eq $after)
 
-    # 5. archive with a path traversal entry is refused
-    $evil = Join-Path $work "$top-evil.zip"
+    # 5. archive with a path traversal entry is refused. Canonical file name
+    # and a valid checksum, so the failure must come from archive inspection.
+    $evilDir = Join-Path $work 'evil'
+    New-Item -ItemType Directory -Path $evilDir -Force | Out-Null
+    $evil = Join-Path $evilDir "$top.zip"
     New-TestArchive -ZipPath $evil -Traversal
     $evilDest = Join-Path $work 'evilbin'
     $r = Invoke-Installer @('-Archive', $evil, '-Checksum', "$evil.sha256", '-Dir', $evilDest)
     Check 'path traversal is refused' ($r.Code -ne 0 -and $r.Output -match 'parent directory reference') $r.Output
     Check 'path traversal installs nothing' (-not (Test-Path -LiteralPath (Join-Path $evilDest 'muxito.exe')))
 
-    # 6. missing archive fails cleanly
-    $r = Invoke-Installer @('-Archive', (Join-Path $work 'nope.zip'), '-Checksum', "$zip.sha256", '-Dir', $dest)
-    Check 'missing archive fails' ($r.Code -ne 0) $r.Output
+    # 6. missing archive fails cleanly (same directory layout, file absent)
+    $missing = Join-Path (Join-Path $work 'missing') "$top.zip"
+    New-Item -ItemType Directory -Path (Split-Path -Parent $missing) -Force | Out-Null
+    $r = Invoke-Installer @('-Archive', $missing, '-Checksum', "$zip.sha256", '-Dir', $dest)
+    Check 'missing archive fails' ($r.Code -ne 0 -and $r.Output -match 'not found') $r.Output
 
     # 7. an unrelated muxito.exe is not overwritten
     $other = Join-Path $work 'other'
