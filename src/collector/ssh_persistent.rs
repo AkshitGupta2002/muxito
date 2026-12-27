@@ -40,11 +40,12 @@
 //! passphrase or a host key. Reconnecting after the session died would need
 //! another prompt; the host stays failed with a clear message instead.
 
-use std::io::{BufRead, BufReader, Write};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Remote loop run by `ssh <target> sh -c <loop>`.
@@ -91,12 +92,132 @@ const CAPTURE_END: &str = "E";
 const PONG: &str = "PONG";
 /// Upper bound on lines accepted for one response (guards memory).
 const MAX_LINES: usize = 200_000;
+/// How many stderr lines of the `ssh` child are kept for error messages.
+const MAX_STDERR_LINES: usize = 6;
+/// Maximum characters kept per stderr line (after sanitization).
+const MAX_STDERR_LINE_CHARS: usize = 160;
+/// Maximum bytes of one stderr line that are buffered while reading.
+const MAX_STDERR_LINE_BYTES: usize = 2048;
+
+/// Bounded, sanitized tail of what the `ssh` child wrote to stderr.
+///
+/// OpenSSH writes its diagnostics there ("Permission denied (password,
+/// publickey).", "Host key verification failed.", "Connection refused", the
+/// host-key fingerprint prompt, ...). The lines are kept for error messages
+/// only: they are sanitized, bounded and never written to the dashboard, so
+/// server-controlled text cannot inject escape sequences into the TUI. OpenSSH
+/// never writes passwords or passphrases to stderr.
+type StderrTail = Arc<Mutex<VecDeque<String>>>;
+
+fn push_stderr_line(tail: &StderrTail, raw: &[u8]) {
+    let text = String::from_utf8_lossy(raw);
+    let line = crate::sanitize::sanitize_line(text.trim(), MAX_STDERR_LINE_CHARS);
+    if line.is_empty() {
+        return;
+    }
+    let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() == MAX_STDERR_LINES {
+        guard.pop_front();
+    }
+    guard.push_back(line);
+}
+
+/// Drain a pipe line by line into `tail`.
+///
+/// Runs on its own thread and always reads until EOF, so a child that writes
+/// a lot to stderr can never block on a full pipe (no deadlock), while memory
+/// stays bounded: only the last [`MAX_STDERR_LINES`] sanitized lines are kept
+/// and an endless line without a newline is dropped beyond
+/// [`MAX_STDERR_LINE_BYTES`].
+fn read_stderr<R: Read>(mut reader: R, tail: StderrTail) {
+    let mut chunk = [0u8; 4096];
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        for &byte in &chunk[..n] {
+            if byte == b'\n' {
+                push_stderr_line(&tail, &line);
+                line.clear();
+            } else if line.len() < MAX_STDERR_LINE_BYTES {
+                line.push(byte);
+            }
+        }
+    }
+    if !line.is_empty() {
+        push_stderr_line(&tail, &line);
+    }
+}
 
 struct Session {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     rx: Option<Receiver<String>>,
+    stderr: StderrTail,
+    stderr_thread: Option<JoinHandle<()>>,
     broken: Option<String>,
+}
+
+impl Session {
+    /// Wait briefly for the child to exit, then kill it, reap it and wait for
+    /// the stderr reader to finish. Returns the exit code when there was one.
+    fn shutdown(&mut self) -> Option<i32> {
+        let mut code = None;
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + Duration::from_millis(300);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        code = Some(status.code().unwrap_or(-1));
+                        break;
+                    }
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+        // The child is gone, so stderr reaches EOF and the reader thread ends.
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+        code
+    }
+
+    /// Last sanitized stderr lines of the child, joined for an error message.
+    fn stderr_summary(&self) -> String {
+        let guard = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .rev()
+            .take(2)
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+}
+
+/// Turn an exit status and the captured stderr into a suffix for error
+/// messages: `" (exit status 255): Permission denied (password,publickey)."`.
+fn describe_failure(code: Option<i32>, stderr: &str) -> String {
+    let mut out = String::new();
+    if let Some(code) = code {
+        out.push_str(&format!(" (exit status {code})"));
+    }
+    if !stderr.is_empty() {
+        out.push_str(": ");
+        out.push_str(stderr);
+    }
+    out
 }
 
 /// Handle to one persistent SSH session. Cheap to clone; requests are
@@ -114,12 +235,18 @@ impl std::fmt::Debug for PersistentTransport {
 }
 
 /// Spawn `program` with exactly `args` and attach pipes for the protocol.
+///
+/// stdout carries the request/response protocol, stdin carries the requests,
+/// and stderr is piped to a reader thread that keeps a bounded, sanitized tail
+/// for error messages. Discarding stderr would hide OpenSSH's diagnostics
+/// ("Permission denied", "Host key verification failed", the host-key
+/// fingerprint, ...) and leave a failed connection without a reason.
 fn spawn_session(program: &str, args: &[String]) -> Result<Session, String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to run {program}: {e}"))?;
@@ -143,10 +270,17 @@ fn spawn_session(program: &str, args: &[String]) -> Result<Session, String> {
             }
         });
     }
+    let stderr: StderrTail = Arc::new(Mutex::new(VecDeque::new()));
+    let stderr_thread = child.stderr.take().map(|err| {
+        let tail = Arc::clone(&stderr);
+        thread::spawn(move || read_stderr(err, tail))
+    });
     Ok(Session {
         child: Some(child),
         stdin,
         rx: Some(rx),
+        stderr,
+        stderr_thread,
         broken: None,
     })
 }
@@ -248,22 +382,7 @@ impl PersistentTransport {
             let _ = stdin.flush();
             // Dropping stdin closes the pipe, so the remote loop also exits.
         }
-        if let Some(mut child) = session.child.take() {
-            let deadline = Instant::now() + Duration::from_millis(500);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(10))
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                }
-            }
-        }
+        session.shutdown();
         session.rx = None;
     }
 
@@ -271,13 +390,18 @@ impl PersistentTransport {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Remember why the session broke (once) and kill the child.
+    ///
+    /// The OpenSSH exit status and the tail of its stderr are appended to the
+    /// message, so the caller sees e.g.
+    /// `ssh connection to user@host closed (exit status 255): Permission denied
+    /// (password,publickey).` instead of a bare "closed".
     fn mark_broken(&self, session: &mut Session, message: &str) -> String {
         if session.broken.is_none() {
-            session.broken = Some(message.to_string());
-            if let Some(mut child) = session.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+            let code = session.shutdown();
+            let stderr = session.stderr_summary();
+            let full = format!("{message}{}", describe_failure(code, &stderr));
+            session.broken = Some(full);
         }
         session
             .broken
@@ -511,6 +635,17 @@ mod tests {
         dir
     }
 
+    /// Write an executable stand-in with the given shell body.
+    fn stand_in(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write stand-in");
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
     #[test]
     fn ping_run_and_close_over_one_session() {
         let dir = temp_dir("run");
@@ -598,6 +733,95 @@ mod tests {
             .capture("%5", 10, Duration::from_secs(10))
             .expect("capture");
         assert_eq!(out, "");
+        t.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- stderr diagnostics -------------------------------------------------
+
+    #[test]
+    fn a_failed_ssh_reports_its_diagnostics_and_exit_status() {
+        let dir = temp_dir("stderr-fail");
+        // What OpenSSH prints when authentication is rejected.
+        let program = stand_in(
+            &dir,
+            "ssh-denied",
+            "printf '%s\\n' \"Warning: Permanently added 'host' (ED25519) to the list of known hosts.\" >&2\n\
+             printf '%s\\n' 'user@host: Permission denied (password,publickey).' >&2\n\
+             exit 255\n",
+        );
+        let args = vec!["user@host".to_string()];
+        let t =
+            PersistentTransport::connect(program.to_str().unwrap(), &args, "user@host").unwrap();
+        let err = t
+            .ping(Duration::from_secs(10))
+            .expect_err("authentication failure must be reported");
+        assert!(err.contains("closed"), "{err}");
+        assert!(err.contains("(exit status 255)"), "{err}");
+        assert!(
+            err.contains("Permission denied (password,publickey)."),
+            "{err}"
+        );
+        // The session stays broken and repeats the same explanation.
+        let again = t.ping(Duration::from_secs(5)).unwrap_err();
+        assert!(again.contains("Permission denied"), "{again}");
+        assert!(again.contains("restart muxito to reconnect"), "{again}");
+        t.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stderr_is_sanitized_and_bounded() {
+        let dir = temp_dir("stderr-sanitize");
+        // Escape sequences, control characters, a very long line and a
+        // newline-free flood: none of it may reach the error message raw.
+        let program = stand_in(
+            &dir,
+            "ssh-noisy",
+            "printf '\\033[31mred\\033[0m\\033]0;title\\007\\rHost key verification failed.\\n' >&2\n\
+             i=0\n\
+             while [ $i -lt 2000 ]; do printf 'noise%05d' $i >&2; i=$((i + 1)); done\n\
+             printf '\\n' >&2\n\
+             exit 3\n",
+        );
+        let args = vec!["user@host".to_string()];
+        let t =
+            PersistentTransport::connect(program.to_str().unwrap(), &args, "user@host").unwrap();
+        let err = t.ping(Duration::from_secs(20)).unwrap_err();
+        assert!(err.contains("(exit status 3)"), "{err}");
+        assert!(err.contains("Host key verification failed."), "{err}");
+        assert!(
+            !err.contains('\u{1b}') && !err.contains('\u{7}'),
+            "escape sequences leaked into the error: {err:?}"
+        );
+        assert!(err.len() < 600, "error message is not bounded: {err:?}");
+        t.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stderr_flood_does_not_deadlock_the_session() {
+        let dir = temp_dir("stderr-flood");
+        // More than a pipe buffer of stderr before answering the protocol: if
+        // stderr were not drained this write would block forever.
+        let program = stand_in(
+            &dir,
+            "ssh-flood",
+            "i=0\n\
+             while [ $i -lt 4000 ]; do\n\
+               printf 'stderr noise line %05d ........................................\\n' $i >&2\n\
+               i=$((i + 1))\n\
+             done\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 ping) printf 'PONG\\n' ;;\n\
+                 quit) exit 0 ;;\n\
+               esac\n\
+             done\n",
+        );
+        let t = PersistentTransport::from_command(program.to_str().unwrap(), &[], "flood").unwrap();
+        t.ping(Duration::from_secs(20))
+            .expect("the session must stay usable while stderr is flooded");
         t.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
