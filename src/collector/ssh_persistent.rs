@@ -536,7 +536,8 @@ impl PersistentTransport {
                 write_failed = true;
             }
             if write_failed {
-                return Err(self.mark_broken(&mut session, "ssh connection lost"));
+                let msg = format!("ssh connection to {} closed", self.display);
+                return Err(self.mark_broken(&mut session, &msg));
             }
         }
         let deadline = Instant::now() + timeout;
@@ -555,7 +556,8 @@ impl PersistentTransport {
             let received = match session.rx.as_ref() {
                 Some(rx) => rx.recv_timeout(remaining),
                 None => {
-                    return Err(self.mark_broken(&mut session, "ssh connection lost"));
+                    let msg = format!("ssh connection to {} closed", self.display);
+                    return Err(self.mark_broken(&mut session, &msg));
                 }
             };
             match received {
