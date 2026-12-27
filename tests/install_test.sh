@@ -314,6 +314,28 @@ fi
 expect_binary "$target"
 case_end
 
+# --- updating an existing macOS (Mach-O) installation -----------------------
+
+new_case update-existing-macho
+run_installer
+expect_rc 0
+target="$CASE/home/.local/bin/muxito"
+# A macOS build is a Mach-O file (64-bit little-endian magic cf fa ed fe), not
+# an ELF file: an existing one that mentions muxito must be replaced too.
+printf '\317\372\355\376\0\0\0\0' > "$target"
+printf 'muxito placeholder' >> "$target"
+chmod 755 "$target"
+macho_before="$CASE/macho-before"
+cp "$target" "$macho_before"
+run_installer
+expect_rc 0
+expect_out "installed successfully"
+if cmp -s "$macho_before" "$target"; then
+    note_fail "the existing Mach-O binary was not replaced"
+fi
+expect_binary "$target"
+case_end
+
 # --- helpers for the failure cases -------------------------------------------
 
 # make_restricted_path DIR: symlinks to every system executable except tmux
@@ -516,19 +538,32 @@ case_end
 new_case unsafe-archive
 top="muxito-v9.9.9-linux-x86_64"
 stage="$WORK/evil"
+rm -rf "$stage"
 mkdir -p "$stage/$top"
 printf 'x' > "$stage/$top/muxito"
 printf 'x' > "$stage/$top/escape"
 mkdir -p "$CASE/mirror/downloads/v9.9.9"
-tar -C "$stage" -czf "$CASE/mirror/downloads/v9.9.9/$top.tar.gz" \
-    --transform "s,^$top/escape$,${top}/../escape," "$top/muxito" "$top/escape" 2>/dev/null
-(cd "$CASE/mirror/downloads/v9.9.9" && write_sha_file "$top.tar.gz")
-run_installer --version v9.9.9 --dir "$CASE/out"
-expect_rc 1
-expect_err "refusing to extract"
-[ -e "$CASE/out/muxito" ] && note_fail "a binary was installed from an unsafe archive"
-[ -e "$CASE/escape" ] && note_fail "an archive entry escaped the extraction directory"
-case_end
+archive="$CASE/mirror/downloads/v9.9.9/$top.tar.gz"
+# An archive with the binary plus one member whose name climbs out of the
+# extraction directory (`../`). GNU tar needs -P to store a `../` member name
+# (its --transform is not portable), and other tars may sanitise it away; when
+# the local tar cannot store such a name the case is reported as skipped
+# instead of silently testing nothing.
+tar -C "$stage/$top" -cf "$CASE/evil.tar" muxito 2>/dev/null
+tar -C "$stage/$top" -rf "$CASE/evil.tar" -P "../$top/escape" 2>/dev/null
+if ! tar -tf "$CASE/evil.tar" 2>/dev/null | grep -q '\.\./'; then
+    printf 'skip %s (this tar will not store a ../ member name)\n' "$CASE_NAME"
+else
+    gzip -c "$CASE/evil.tar" > "$archive"
+    (cd "$CASE/mirror/downloads/v9.9.9" && write_sha_file "$top.tar.gz")
+    run_installer --version v9.9.9 --dir "$CASE/out"
+    expect_rc 1
+    expect_err "refusing to extract"
+    [ -e "$CASE/out/muxito" ] && note_fail "a binary was installed from an unsafe archive"
+    [ -e "$CASE/escape" ] && note_fail "an archive entry escaped the extraction directory"
+    case_end
+fi
+rm -f "$CASE/evil.tar"
 
 # --- archive without the muxito binary -----------------------------------
 
@@ -542,14 +577,22 @@ case_end
 
 # --- binary that needs a newer glibc -------------------------------------
 
-new_case glibc-too-new
-make_simple_archive "$CASE/mirror" v9.9.7 linux-x86_64 muxito "GLIBC_2.34 GLIBC_2.99
+# The installer compares the glibc a binary needs with the glibc of the machine
+# it runs on (`getconf GNU_LIBC_VERSION` or `ldd --version`), neither of which
+# exists on macOS, so this case only runs on a glibc host.
+host_os=$(uname -s 2>/dev/null || printf 'unknown')
+if [ "$host_os" != "Linux" ]; then
+    printf 'skip glibc-too-new (no glibc on this host: %s)\n' "$host_os"
+else
+    new_case glibc-too-new
+    make_simple_archive "$CASE/mirror" v9.9.7 linux-x86_64 muxito "GLIBC_2.34 GLIBC_2.99
 "
-run_installer --version v9.9.7 --dir "$CASE/out"
-expect_rc 1
-expect_err "needs glibc 2.99"
-[ -e "$CASE/out/muxito" ] && note_fail "a binary was installed although it needs a newer glibc"
-case_end
+    run_installer --version v9.9.7 --dir "$CASE/out"
+    expect_rc 1
+    expect_err "needs glibc 2.99"
+    [ -e "$CASE/out/muxito" ] && note_fail "a binary was installed although it needs a newer glibc"
+    case_end
+fi
 
 # --- latest release without the GitHub API (redirect fallback) ----------
 

@@ -24,9 +24,11 @@
 
 use std::collections::HashMap;
 
-#[cfg(target_os = "linux")]
+/// Whether this build can monitor the local machine: Linux (via `/proc`) and
+/// macOS (via libproc/sysctl). Windows 0.3.0 is remote-only.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub const LOCAL_SUPPORTED: bool = true;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const LOCAL_SUPPORTED: bool = false;
 
 /// Normalized metadata of one process.
@@ -221,7 +223,12 @@ pub fn sample() -> HostSample {
     crate::collector::linux::sample()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn sample() -> HostSample {
+    crate::collector::macos::sample()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn sample() -> HostSample {
     HostSample::default()
 }
@@ -232,7 +239,12 @@ pub fn facts() -> HostFacts {
     crate::collector::linux::facts()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn facts() -> HostFacts {
+    crate::collector::macos::facts()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn facts() -> HostFacts {
     HostFacts::default()
 }
@@ -243,7 +255,12 @@ pub fn cpu_count() -> usize {
     crate::collector::linux::cpu_count()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn cpu_count() -> usize {
+    crate::collector::macos::cpu_count()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn cpu_count() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -331,6 +348,57 @@ mod tests {
 
     #[test]
     fn local_support_flag_matches_the_target() {
-        assert_eq!(LOCAL_SUPPORTED, cfg!(target_os = "linux"));
+        assert_eq!(
+            LOCAL_SUPPORTED,
+            cfg!(any(target_os = "linux", target_os = "macos"))
+        );
+    }
+
+    /// Capability regression test for Linux: local monitoring is supported and
+    /// the dispatch reaches the `/proc` backend (not the empty fallback).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_monitoring_is_supported_on_linux() {
+        const { assert!(LOCAL_SUPPORTED) };
+        let hs = sample();
+        assert!(!hs.processes.is_empty(), "/proc returned no processes");
+        assert!(hs.mem.total_kb > 0, "/proc/meminfo was not read");
+        assert!(hs.ticks_per_sec > 0, "clock ticks were not read");
+        assert!(hs.cpu.is_some(), "/proc/stat was not read");
+    }
+
+    /// Capability regression test for macOS: local monitoring is supported and
+    /// the dispatch reaches the libproc/Mach backend. `HostSample::default()`
+    /// (the unsupported fallback) has no processes, no memory and
+    /// `ticks_per_sec == 0`, so this fails if the macOS dispatch is missing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn local_monitoring_is_supported_on_macos() {
+        const { assert!(LOCAL_SUPPORTED) };
+        let hs = sample();
+        assert!(!hs.processes.is_empty(), "libproc returned no processes");
+        assert!(hs.mem.total_kb > 0, "hw.memsize was not read");
+        assert_eq!(hs.ticks_per_sec, 1_000_000_000, "macOS CPU time is ns");
+        let cpu = hs
+            .cpu
+            .as_ref()
+            .expect("Mach host CPU statistics were not read");
+        assert!(cpu.total > 0, "host CPU counters were empty");
+        assert!(cpu.idle <= cpu.total, "idle exceeds total");
+        assert_eq!(cpu.per_core.len(), cpu_count(), "per-core counters missing");
+        assert!(cpu_count() >= 1, "CPU count probe failed");
+        assert!(!facts().hostname_or_localhost().is_empty());
+    }
+
+    /// Capability regression test for Windows: local monitoring is unsupported
+    /// and the dispatch returns the empty fallback.
+    #[cfg(windows)]
+    #[test]
+    fn local_monitoring_is_unsupported_on_windows() {
+        const { assert!(!LOCAL_SUPPORTED) };
+        let hs = sample();
+        assert!(hs.processes.is_empty());
+        assert_eq!(hs.mem.total_kb, 0);
+        assert_eq!(hs.ticks_per_sec, 0);
     }
 }

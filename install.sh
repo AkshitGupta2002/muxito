@@ -440,7 +440,15 @@ if [ -e "$TARGET" ] || [ -L "$TARGET" ]; then
     [ -f "$TARGET" ] && [ ! -L "$TARGET" ] \
         || die "$TARGET exists and is not a regular file; refusing to replace it"
     magic=$(od -An -tx1 -N4 "$TARGET" 2>/dev/null | tr -d ' \n' || printf '')
-    if [ "$magic" != "7f454c46" ] || ! grep -q -a 'muxito' "$TARGET" 2>/dev/null; then
+    # A muxito binary is an ELF file on Linux (7f454c46) and a Mach-O file on
+    # macOS: 64-bit little-endian (cffaedfe) for the thin arm64/x86_64 builds,
+    # or a universal binary (cafebabe / cafebabf). Anything else, or a file
+    # that does not mention muxito, is left alone.
+    case "$magic" in
+        7f454c46|cffaedfe|cafebabe|cafebabf) existing_is_binary=1 ;;
+        *) existing_is_binary=0 ;;
+    esac
+    if [ "$existing_is_binary" -ne 1 ] || ! grep -q -a 'muxito' "$TARGET" 2>/dev/null; then
         die "$TARGET exists and does not look like a muxito binary; refusing to replace it (remove it or use --dir)"
     fi
 fi

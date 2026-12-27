@@ -9,6 +9,13 @@
 //! Each test creates its own isolated tmux servers on private sockets under
 //! the system temp directory and removes them again; the user's tmux sessions
 //! are never touched.
+//!
+//! Because the fake `ssh` runs the streamed remote collector script on the
+//! machine running the tests, and that script reads Linux `/proc`, assertions
+//! that need remote *process* data (process counts, RSS, GPU attribution) are
+//! compiled for Linux only. Session discovery, id namespacing, previews, the
+//! SSH command line and the cleanup are checked on every Unix platform, so the
+//! macOS job exercises the same transport code path.
 
 #![cfg(unix)]
 use std::fs;
@@ -274,9 +281,15 @@ fn remote_host_monitoring_end_to_end() {
     assert!(id.starts_with("user@fakehost:54322|$"), "id: {id}");
     assert!(alpha["id_raw"].as_str().unwrap().starts_with('$'));
     assert!(!alpha["host"].as_str().unwrap().is_empty());
-    assert!(alpha["process_count"].as_u64().unwrap() >= 1);
-    assert!(alpha["rss_bytes"].as_u64().unwrap() > 0);
     assert!(alpha["pane_count"].as_u64().unwrap() >= 1);
+    // The simulated remote host is this machine and the remote script reads
+    // Linux `/proc`, so process and RSS records only exist on Linux (see the
+    // module comment).
+    #[cfg(target_os = "linux")]
+    {
+        assert!(alpha["process_count"].as_u64().unwrap() >= 1);
+        assert!(alpha["rss_bytes"].as_u64().unwrap() > 0);
+    }
     let hosts = v["hosts"].as_array().unwrap();
     assert_eq!(hosts.len(), 1);
     assert_eq!(hosts[0]["key"], "user@fakehost:54322");
@@ -314,6 +327,10 @@ fn remote_host_monitoring_end_to_end() {
     );
 }
 
+/// The fake remote host is this machine: attributing the PID the fake
+/// `nvidia-smi` reports to its pane needs the process table the remote script
+/// reads from Linux `/proc`, so this test only runs on Linux.
+#[cfg(target_os = "linux")]
 #[test]
 fn remote_gpu_metrics_via_nvidia_smi() {
     let Some(h) = Harness::new("gpu") else { return };
@@ -588,6 +605,8 @@ fn remote_preview_search_and_pane_inspection() {
     assert!(out.status.success(), "stderr: {}", stderr_of(&out));
     let pv = json_of(&out);
     assert_eq!(pv["id"], pane_id.as_str());
+    // Process attribution for the simulated remote host needs Linux `/proc`.
+    #[cfg(target_os = "linux")]
     assert!(pv["process_count"].as_u64().unwrap() >= 1);
     assert_eq!(pv["host_key"], "u@searchhost");
 }

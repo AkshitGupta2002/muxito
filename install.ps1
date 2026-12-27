@@ -157,6 +157,12 @@ try {
     $zipPath = Join-Path $Work $ArchiveName
     $sumPath = Join-Path $Work $ChecksumName
     if ($Archive) {
+        if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) {
+            Fail "archive file not found: $Archive"
+        }
+        if (-not (Test-Path -LiteralPath $Checksum -PathType Leaf)) {
+            Fail "checksum file not found: $Checksum"
+        }
         Copy-Item -LiteralPath $Archive -Destination $zipPath
         Copy-Item -LiteralPath $Checksum -Destination $sumPath
     } else {
