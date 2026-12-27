@@ -20,6 +20,13 @@ on:
       - 'release/**'
   workflow_dispatch:
 
+# One in-flight run per ref: a new push to the same branch or pull request
+# cancels the superseded run (all of its platform jobs), while runs of other
+# branches are independent and the jobs inside one run are unaffected.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
