@@ -1,6 +1,6 @@
 [package]
 name = "muxito"
-version = "0.3.0"
+version = "0.3.0-rc.1"
 edition = "2021"
 rust-version = "1.85"
 description = "A lightweight, agentless terminal dashboard for monitoring local and remote tmux sessions, resource consumption and terminal activity."

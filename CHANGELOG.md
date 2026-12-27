@@ -4,12 +4,50 @@ All notable changes to muxito are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
-## [0.3.0] - 2026-12-26
+## [0.3.0-rc.1] - 2026-12-27
+
+Release candidate for 0.3.0, published as a **GitHub pre-release** for manual
+acceptance testing. `v0.2.0` stays the latest stable release: both installers
+keep choosing it unless a version is given explicitly (`--version v0.3.0-rc.1`
+on Linux and macOS, `-Version v0.3.0-rc.1` on Windows).
 
 First cross-platform release: native macOS and native Windows (remote-only)
 support on top of the Linux release, with a shared platform layer, a
 persistent SSH transport for platforms without OpenSSH multiplexing, and
 installers for every supported platform.
+
+### Validation status of this candidate
+
+Automated on native runners (`.github/workflows/ci.yml`, all six jobs green on
+`release/v0.3.0` before this tag is pushed):
+
+- **Linux x86_64** (ubuntu-22.04, glibc 2.35 baseline), native: `cargo fmt
+  --check`, clippy with and without the `gpu` feature, `cargo test` (133 unit
+  + 5 CLI + 5 SSH integration tests, with and without GPU support),
+  `tests/install_test.sh` (33 cases against a fake release mirror, run with
+  the pre-release tag), `tests/release_test.sh` (version, tag, channel and
+  asset names) and a release build.
+- **macOS 15, Apple Silicon** (native arm64): clippy, `cargo test` against the
+  native libproc/Mach collector (133 unit + 5 CLI + 4 SSH integration tests;
+  the three SSH assertions that need a Linux remote host are compiled for
+  Linux only), `tests/install_test.sh` on macOS and a native release build.
+- **Windows x86_64** (native): clippy, unit tests (112), release build,
+  PowerShell parser check of `install.ps1`, the PowerShell installer suite
+  (15 cases, local archive mode, run with the pre-release tag) and packaging.
+
+Cross-compiled only, **not** executed natively:
+
+- **macOS Intel** (`x86_64-apple-darwin`): built on the Apple Silicon runner
+  and compile-checked with `cargo check --all-targets`; it needs an Intel Mac
+  or Rosetta for a real run.
+
+Pending manual acceptance tests before 0.3.0 final:
+
+- Windows: installing this pre-release with the native PowerShell installer
+  (`install.ps1 -Version v0.3.0-rc.1`) and running `muxito.exe`.
+- Windows → Linux: monitoring a real Linux workstation over SSH with a custom
+  port (`muxito --host user@host --port <port>`).
+- macOS: installing and running the Apple Silicon archive on a real machine.
 
 ### Added
 
@@ -61,6 +99,18 @@ installers for every supported platform.
   `SHA256SUMS`.
 - `docs/release-process.md`: branch model, integration flow, CI requirements,
   release-candidate validation, tagging, maintenance and rollback procedures.
+- **Pre-release support in the release tooling**: version tags with a SemVer
+  pre-release suffix (for example `v0.3.0-rc.1`) are published by
+  `.github/workflows/release.yml` as GitHub **pre-releases** (`--prerelease
+  --latest=false`, also when the release is updated), so the newest stable
+  release stays "latest"; the generated release notes carry a pre-release
+  banner with the explicit install commands. Both installers accept such tags
+  explicitly (`--version v0.3.0-rc.1` / `-Version v0.3.0-rc.1` and without
+  the leading `v`) and keep installing the latest stable release by default;
+  their help text now says so. `tests/release_test.sh` checks that
+  `Cargo.toml` and `Cargo.lock` agree, derives the tag and the five archive
+  names, and guards the pre-release rules of the workflow; the Linux and
+  PowerShell installer suites run against a pre-release tag (`-rc.1`).
 
 ### Changed
 
@@ -72,7 +122,7 @@ installers for every supported platform.
   requirement from 2.39 to 2.35.
 - Linux installer: unknown platforms now point Windows users at `install.ps1`;
   `--no-gpu` on macOS explains that there is only one macOS build.
-- Version 0.3.0.
+- Version 0.3.0-rc.1.
 
 ### Fixed
 
