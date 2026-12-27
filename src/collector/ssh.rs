@@ -1283,13 +1283,25 @@ mod tests {
 
     #[test]
     fn persistent_session_argv_is_built_per_host() {
-        for (destination, port) in [
-            ("alpha", None),
-            ("user@beta", Some(2200)),
-            ("gamma.example.com", Some(2222)),
-            ("u@hpc", Some(2200)),
+        for (destination, port, display) in [
+            ("alpha", None, "alpha"),
+            ("user@beta", Some(2200), "user@beta:2200"),
+            ("gamma.example.com", Some(2222), "gamma.example.com:2222"),
+            ("u@hpc", Some(2200), "u@hpc:2200"),
         ] {
             assert_persistent_argv(destination, port);
+            // The last ssh argument is the plain destination: with a port it
+            // must differ from the display form `host:port`.
+            let argv = crate::collector::ssh_persistent::PersistentTransport::connect_args(
+                &SshTarget::persistent_session_args(destination, port),
+            );
+            let dest_arg = &argv[argv.len() - 2];
+            assert_eq!(dest_arg, destination, "{argv:?}");
+            if port.is_some() {
+                assert_ne!(dest_arg, display, "{argv:?}");
+            } else {
+                assert_eq!(dest_arg, display, "{argv:?}");
+            }
         }
     }
 
@@ -1516,7 +1528,14 @@ mod windows_tests {
                 destination,
                 "the destination is the last ssh argument: {argv:?}"
             );
-            assert_ne!(argv[argv.len() - 2], display, "{argv:?}");
+            if port.is_some() {
+                // With a port, `display` is `host:port`; the argument must be
+                // the plain destination, never the display form.
+                assert_ne!(argv[argv.len() - 2], display, "{argv:?}");
+                assert!(display.contains(':'), "{display}");
+            } else {
+                assert_eq!(display, destination, "{display} vs {destination}");
+            }
             match expected {
                 Some(p) => assert!(
                     argv.windows(2).any(|w| w[0] == "-p" && w[1] == p),
