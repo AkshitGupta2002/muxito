@@ -33,15 +33,29 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, compact: bool) {
     }
 
     if cards.is_empty() {
-        let lines = vec![
+        let mut lines = vec![
             Line::from(Span::styled(" Live grid", th::title())),
             Line::from(""),
-            Line::from(Span::styled(" No sessions to display.", th::dim())),
-            Line::from(Span::styled(
+        ];
+        if app.has_sample() {
+            lines.push(Line::from(Span::styled(
+                " No sessions to display.",
+                th::dim(),
+            )));
+            lines.push(Line::from(Span::styled(
                 " Pin sessions in the overview with [p], or start a tmux session.",
                 th::dim(),
-            )),
-        ];
+            )));
+        } else {
+            // Nothing was collected: an empty grid is not "no sessions".
+            lines.push(Line::from(Span::styled(" No sample received", th::warn())));
+            if let Some(err) = app.connection_error() {
+                lines.push(Line::from(Span::styled(
+                    format!(" {}", truncate(&err, area.width.saturating_sub(2) as usize)),
+                    th::bad(),
+                )));
+            }
+        }
         frame.render_widget(Paragraph::new(lines), area);
         return;
     }

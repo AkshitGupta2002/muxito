@@ -193,28 +193,51 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect, compact: bool) {
     } else {
         format!("'{}'", truncate(&app.filter, 18))
     };
-    let title = format!(
-        " SESSIONS {}-{} of {} ({} total) · sort {}{} · filter {} · pinned {} ",
-        first,
-        last,
-        ids.len(),
-        total,
-        app.sort.label(),
-        if app.sort_desc { "↓" } else { "↑" },
-        filter_txt,
-        app.pinned.len()
-    );
+    let have_sample = app.has_sample();
+    let title = if have_sample {
+        format!(
+            " SESSIONS {}-{} of {} ({} total) · sort {}{} · filter {} · pinned {} ",
+            first,
+            last,
+            ids.len(),
+            total,
+            app.sort.label(),
+            if app.sort_desc { "↓" } else { "↑" },
+            filter_txt,
+            app.pinned.len()
+        )
+    } else {
+        // No sample: there is no session count to show, only the failure.
+        format!(
+            " SESSIONS · no sample received · sort {}{} · filter {} · pinned {} ",
+            app.sort.label(),
+            if app.sort_desc { "↓" } else { "↑" },
+            filter_txt,
+            app.pinned.len()
+        )
+    };
 
     let multi = app.is_multi_host();
-    let mut lines: Vec<Line> = Vec::with_capacity(rows + 1);
+    let mut lines: Vec<Line> = Vec::with_capacity(rows + 2);
     lines.push(header_line(inner_w, compact, multi));
     if ids.is_empty() {
-        let msg = if total == 0 {
-            " no tmux sessions found - start one with `tmux new -s work`, or pass --socket"
+        if !have_sample {
+            // A failed connection is not "no tmux sessions": show the state and
+            // the host error instead.
+            lines.push(Line::from(Span::styled(" No sample received", th::warn())));
+            let detail = match app.connection_error() {
+                Some(err) => format!(" {}", truncate(&err, inner_w.saturating_sub(1))),
+                None => " waiting for the first sample from this host".to_string(),
+            };
+            lines.push(Line::from(Span::styled(detail, th::bad())));
         } else {
-            " no sessions match the filter (press Esc to clear it)"
-        };
-        lines.push(Line::from(Span::styled(msg.to_string(), th::dim())));
+            let msg = if total == 0 {
+                connected_empty_message(app)
+            } else {
+                " no sessions match the filter (press Esc to clear it)".to_string()
+            };
+            lines.push(Line::from(Span::styled(msg, th::dim())));
+        }
     } else if let Some(snap) = &app.snapshot {
         for (i, id) in ids.iter().enumerate().skip(off).take(rows) {
             if let Some(s) = snap.session(id) {
@@ -224,6 +247,28 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect, compact: bool) {
     }
     let block = panel(truncate(&title, inner_w), false);
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Message for a host that answered but runs no tmux sessions.
+///
+/// Kept separate from the "no sample received" state: a reachable workstation
+/// without sessions is a different situation from an unreachable one.
+fn connected_empty_message(app: &App) -> String {
+    let snap = app.snapshot.as_ref();
+    if app.is_multi_host() {
+        return " no tmux sessions on the monitored hosts - start one with `tmux new -s work`"
+            .to_string();
+    }
+    let is_remote = snap.map(|s| s.is_remote).unwrap_or(false);
+    if is_remote {
+        let label = snap
+            .map(|s| s.host_label.clone())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| "the remote host".to_string());
+        format!(" no tmux sessions found on {label} - start one there with `tmux new -s work`")
+    } else {
+        " no tmux sessions found - start one with `tmux new -s work`, or pass --socket".to_string()
+    }
 }
 
 fn draw_selected_preview(frame: &mut Frame, app: &App, area: Rect) {

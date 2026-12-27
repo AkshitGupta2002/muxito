@@ -80,17 +80,20 @@ pub fn host_display(snap: &crate::model::Snapshot) -> String {
 fn draw_header(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
     let snap = app.snapshot.as_ref();
     let host = snap.map(host_display).unwrap_or_else(|| "host".to_string());
+    let have_sample = app.has_sample();
     let age = app.snapshot_age_ms();
     let stale = age
         .map(|a| a > app.settings.interval_ms.saturating_mul(3))
         .unwrap_or(false);
-    let age_txt = match age {
-        Some(a) => format!(
+    // No sample yet (0) is not "the epoch": never show an age for it.
+    let age_txt = match (snap, age) {
+        (None, _) => "waiting for first sample".to_string(),
+        (Some(_), None) => "No sample received".to_string(),
+        (Some(_), Some(a)) => format!(
             "sample {} ago{}",
             fmt_age_ms(a),
             if stale { " (STALE)" } else { "" }
         ),
-        None => "waiting for first sample".to_string(),
     };
     let mut lines: Vec<Line> = Vec::new();
 
@@ -119,43 +122,73 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
     l1.push(Span::raw("  "));
     l1.push(Span::styled(
         age_txt,
-        if stale { th::warn() } else { th::dim() },
+        if stale {
+            th::warn()
+        } else if snap.is_some() && !have_sample {
+            th::bad()
+        } else {
+            th::dim()
+        },
     ));
     lines.push(Line::from(l1));
 
-    // Line 2: counts and tmux workload totals.
+    // Line 2: counts and tmux workload totals, or the connection failure.
     if let Some(s) = snap {
-        let mut l2 = vec![Span::styled(
-            format!(
-                " {} sessions | {} panes | {} tmux processes | {} threads",
-                s.sessions.len(),
-                s.panes.len(),
-                s.combined.process_count,
-                s.combined.thread_count
-            ),
-            th::label(),
-        )];
-        if !compact {
-            l2.push(Span::styled(
+        if !have_sample {
+            // Nothing was collected: say so and show the connection error
+            // instead of a misleading "0 sessions" line.
+            let mut l2 = vec![Span::styled(" No sample received", th::warn())];
+            if let Some(err) = s.hosts.iter().find_map(|h| h.error.clone()) {
+                let room = (area.width as usize).saturating_sub(28);
+                l2.push(Span::styled(
+                    format!(" - {}", truncate(&err, room.max(8))),
+                    th::bad(),
+                ));
+            }
+            lines.push(Line::from(l2));
+        } else {
+            let mut l2 = vec![Span::styled(
                 format!(
-                    "  |  tmux CPU {:.0}%  RAM {}  VRAM {}",
-                    s.combined.cpu_pct,
-                    fmt_mem(Some(s.combined.rss_bytes)),
-                    if s.gpu.is_ready() {
-                        fmt_mem(Some(s.combined.vram_bytes))
-                    } else {
-                        "N/A".to_string()
-                    }
+                    " {} sessions | {} panes | {} tmux processes | {} threads",
+                    s.sessions.len(),
+                    s.panes.len(),
+                    s.combined.process_count,
+                    s.combined.thread_count
                 ),
-                th::dim(),
-            ));
+                th::label(),
+            )];
+            if !compact {
+                l2.push(Span::styled(
+                    format!(
+                        "  |  tmux CPU {:.0}%  RAM {}  VRAM {}",
+                        s.combined.cpu_pct,
+                        fmt_mem(Some(s.combined.rss_bytes)),
+                        if s.gpu.is_ready() {
+                            fmt_mem(Some(s.combined.vram_bytes))
+                        } else {
+                            "N/A".to_string()
+                        }
+                    ),
+                    th::dim(),
+                ));
+            }
+            lines.push(Line::from(l2));
         }
-        lines.push(Line::from(l2));
     } else {
         lines.push(Line::from(Span::styled(
             " connecting to tmux and /proc ...",
             th::dim(),
         )));
+    }
+
+    // Without a sample every metric is unknown; do not draw zero gauges.
+    if snap.is_some() && !have_sample {
+        lines.push(Line::from(Span::styled(
+            " HOST CPU N/A  RAM N/A  SWAP N/A  LOAD N/A  GPU N/A",
+            th::dim(),
+        )));
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
     }
 
     // Host gauges (lines 3 and, when not compact, 4).
@@ -612,4 +645,162 @@ pub fn draw_expanded(frame: &mut Frame, app: &App, area: Rect) {
         pad_top(pv.lines, inner_h)
     };
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{HostLink, PreviewDone, PreviewJob};
+    use crate::cli::Settings;
+    use crate::engine::activity::Thresholds;
+    use crate::model::{HostEntry, Snapshot};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{mpsc, Arc};
+
+    const FAILURE: &str = "ssh connection to u@hpc failed: ssh connection to u@hpc closed \
+                           (exit status 255): u@hpc: Permission denied (password,publickey).";
+
+    fn settings() -> Settings {
+        Settings {
+            socket: None,
+            targets: vec![crate::cli::HostTarget::Local],
+            interval_ms: 1000,
+            topology_interval_ms: 5000,
+            gpu_interval_ms: 2000,
+            preview_interval_ms: 500,
+            preview_lines: 200,
+            enable_gpu: false,
+            json: false,
+            thresholds: Thresholds::default(),
+        }
+    }
+
+    fn app_with(snap: Snapshot) -> App {
+        let (_tx_snap, rx_snap) = mpsc::sync_channel::<Snapshot>(1);
+        let (tx_prev, _rx_prev) = mpsc::sync_channel::<PreviewJob>(2);
+        let (_tx_done, rx_done) = mpsc::channel::<PreviewDone>();
+        let link = HostLink {
+            key: "hpc".into(),
+            rx_snapshot: rx_snap,
+            refresh: Arc::new(AtomicBool::new(false)),
+            tx_preview: tx_prev,
+        };
+        let mut app = App::new(settings(), vec![link], rx_done);
+        app.ingest_host_snapshot(0, snap);
+        app
+    }
+
+    /// A remote host that never answered: error set, no sample timestamp.
+    fn failed_remote() -> Snapshot {
+        Snapshot {
+            host_key: "hpc".into(),
+            host_label: "hpc".into(),
+            is_remote: true,
+            hosts: vec![HostEntry {
+                key: "hpc".into(),
+                label: "hpc".into(),
+                destination: Some("u@hpc:22".into()),
+                error: Some(FAILURE.into()),
+                sample_ts_ms: 0,
+                is_remote: true,
+            }],
+            warnings: vec![format!("hpc: {FAILURE}")],
+            sample_ts_ms: 0,
+            ..Snapshot::default()
+        }
+    }
+
+    /// A host that answered but runs no tmux sessions.
+    fn connected_without_sessions() -> Snapshot {
+        let now = crate::model::now_ms();
+        Snapshot {
+            host_key: "hpc".into(),
+            host_label: "hpc".into(),
+            is_remote: true,
+            hosts: vec![HostEntry {
+                key: "hpc".into(),
+                label: "hpc".into(),
+                destination: Some("u@hpc:22".into()),
+                error: None,
+                sample_ts_ms: now,
+                is_remote: true,
+            }],
+            sample_ts_ms: now,
+            ..Snapshot::default()
+        }
+    }
+
+    fn render(app: &mut App) -> String {
+        let backend = TestBackend::new(120, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(buffer.cell((x, y)).map(|c| c.symbol()).unwrap_or(" "));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn a_failed_connection_is_reported_as_no_sample_without_an_epoch_age() {
+        let mut app = app_with(failed_remote());
+        assert!(!app.has_sample());
+        assert_eq!(
+            app.snapshot_age_ms(),
+            None,
+            "no sample must not be aged from the Unix epoch"
+        );
+        let screen = render(&mut app);
+        assert!(screen.contains("No sample received"), "{screen}");
+        assert!(screen.contains("Permission denied"), "{screen}");
+        assert!(
+            screen.contains("HOST CPU N/A") && screen.contains("GPU N/A"),
+            "metrics must be unavailable, not zero: {screen}"
+        );
+        assert!(
+            !screen.contains("0 sessions"),
+            "a failed connection is not an empty host: {screen}"
+        );
+        assert!(
+            !screen.contains(" ago"),
+            "no age may be computed without a sample: {screen}"
+        );
+        assert!(
+            !screen.contains("no tmux sessions"),
+            "a failure must not read like an empty workstation: {screen}"
+        );
+    }
+
+    #[test]
+    fn a_connected_host_without_sessions_is_not_reported_as_a_failure() {
+        let mut app = app_with(connected_without_sessions());
+        assert!(app.has_sample());
+        assert!(app.snapshot_age_ms().is_some());
+        assert_eq!(app.connection_error(), None);
+        let screen = render(&mut app);
+        assert!(screen.contains("no tmux sessions found on hpc"), "{screen}");
+        assert!(!screen.contains("No sample received"), "{screen}");
+        assert!(screen.contains("0 sessions"), "{screen}");
+    }
+
+    #[test]
+    fn grid_and_inspector_explain_that_no_sample_arrived() {
+        let mut app = app_with(failed_remote());
+        app.view = View::Grid;
+        let screen = render(&mut app);
+        assert!(screen.contains("No sample received"), "{screen}");
+        assert!(screen.contains("Permission denied"), "{screen}");
+        assert!(!screen.contains("No sessions to display"), "{screen}");
+
+        app.view = View::Inspector;
+        let screen = render(&mut app);
+        assert!(screen.contains("No sample received"), "{screen}");
+        assert!(screen.contains("Permission denied"), "{screen}");
+    }
 }

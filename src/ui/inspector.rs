@@ -22,6 +22,27 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
         return;
     };
     let Some(sid) = app.selected_session.clone() else {
+        // Nothing to inspect: say whether the host answered or not, instead of
+        // leaving the view blank.
+        let mut lines = vec![
+            Line::from(Span::styled(" Inspector", th::title())),
+            Line::from(""),
+        ];
+        if app.has_sample() {
+            lines.push(Line::from(Span::styled(
+                " No session selected - choose one in the Overview.",
+                th::dim(),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(" No sample received", th::warn())));
+            if let Some(err) = app.connection_error() {
+                lines.push(Line::from(Span::styled(
+                    format!(" {}", truncate(&err, area.width.saturating_sub(2) as usize)),
+                    th::bad(),
+                )));
+            }
+        }
+        frame.render_widget(Paragraph::new(lines), area);
         return;
     };
     let Some(sess) = snap.session(&sid) else {
