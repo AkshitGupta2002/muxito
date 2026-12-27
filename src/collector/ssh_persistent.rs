@@ -43,12 +43,18 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
-/// Remote loop run by `ssh <target> sh -c <loop>`.
+/// Remote loop run as the single remote command `sh -c '<loop>'`.
+///
+/// OpenSSH joins the remote command arguments with single spaces and hands the
+/// result to the remote user's shell, so the loop must reach `ssh` as one
+/// properly quoted word (see [`shell_quote`] and
+/// [`PersistentTransport::connect`]).
 const REMOTE_LOOP: &str = r#"set -f
 while IFS= read -r req; do
   case "$req" in
@@ -129,7 +135,7 @@ fn push_stderr_line(tail: &StderrTail, raw: &[u8]) {
 /// stays bounded: only the last [`MAX_STDERR_LINES`] sanitized lines are kept
 /// and an endless line without a newline is dropped beyond
 /// [`MAX_STDERR_LINE_BYTES`].
-fn read_stderr<R: Read>(mut reader: R, tail: StderrTail) {
+fn read_stderr<R: Read>(mut reader: R, tail: StderrTail, done: Arc<AtomicBool>) {
     let mut chunk = [0u8; 4096];
     let mut line: Vec<u8> = Vec::new();
     loop {
@@ -150,6 +156,7 @@ fn read_stderr<R: Read>(mut reader: R, tail: StderrTail) {
     if !line.is_empty() {
         push_stderr_line(&tail, &line);
     }
+    done.store(true, Ordering::Relaxed);
 }
 
 struct Session {
@@ -157,14 +164,23 @@ struct Session {
     stdin: Option<ChildStdin>,
     rx: Option<Receiver<String>>,
     stderr: StderrTail,
-    stderr_thread: Option<JoinHandle<()>>,
+    /// Set by the stderr reader thread when the pipe reached EOF.
+    stderr_done: Arc<AtomicBool>,
     broken: Option<String>,
 }
 
 impl Session {
-    /// Wait briefly for the child to exit, then kill it, reap it and wait for
-    /// the stderr reader to finish. Returns the exit code when there was one.
+    /// Stop the session: close the request pipe, wait briefly for the child to
+    /// exit on its own, kill it otherwise, reap it and give the stderr reader a
+    /// moment to finish. Returns the child's exit code when there was one.
+    ///
+    /// The stderr thread is never joined unconditionally: a grandchild (or an
+    /// askpass helper) that inherited the pipe could keep it open after `ssh`
+    /// died and a join would block the collector forever.
     fn shutdown(&mut self) -> Option<i32> {
+        // Closing stdin lets the remote loop exit on EOF even if the kill
+        // below only reaches the local `ssh` process.
+        self.stdin.take();
         let mut code = None;
         if let Some(mut child) = self.child.take() {
             let deadline = Instant::now() + Duration::from_millis(300);
@@ -185,9 +201,9 @@ impl Session {
                 }
             }
         }
-        // The child is gone, so stderr reaches EOF and the reader thread ends.
-        if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
+        let deadline = Instant::now() + Duration::from_millis(150);
+        while !self.stderr_done.load(Ordering::Relaxed) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
         }
         code
     }
@@ -217,6 +233,28 @@ fn describe_failure(code: Option<i32>, stderr: &str) -> String {
         out.push_str(": ");
         out.push_str(stderr);
     }
+    out
+}
+
+/// Quote `value` as a single POSIX shell word.
+///
+/// The value is wrapped in single quotes and every embedded `'` becomes
+/// `'\''` (close the quote, add an escaped quote, reopen it). Inside single
+/// quotes a POSIX shell treats every other character - `$`, backticks,
+/// backslashes, double quotes, semicolons, newlines - literally, so nothing
+/// else needs escaping. The result is safe to hand to `ssh` as the remote
+/// command, where the remote login shell parses it again.
+fn shell_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
     out
 }
 
@@ -271,30 +309,39 @@ fn spawn_session(program: &str, args: &[String]) -> Result<Session, String> {
         });
     }
     let stderr: StderrTail = Arc::new(Mutex::new(VecDeque::new()));
-    let stderr_thread = child.stderr.take().map(|err| {
+    let stderr_done = Arc::new(AtomicBool::new(false));
+    if let Some(err) = child.stderr.take() {
         let tail = Arc::clone(&stderr);
-        thread::spawn(move || read_stderr(err, tail))
-    });
+        let done = Arc::clone(&stderr_done);
+        thread::spawn(move || read_stderr(err, tail, done));
+    } else {
+        stderr_done.store(true, Ordering::Relaxed);
+    }
     Ok(Session {
         child: Some(child),
         stdin,
         rx: Some(rx),
         stderr,
-        stderr_thread,
+        stderr_done,
         broken: None,
     })
 }
 
 impl PersistentTransport {
     /// Start an SSH session: the spawned command is
-    /// `program <args> sh -c <loop>`, i.e. the user's `ssh` with its options
-    /// and destination followed by the remote request loop.
+    /// `program <args> "sh -c '<loop>'"`, i.e. the user's `ssh` with its
+    /// options and destination followed by one shell-quoted remote command.
+    ///
+    /// OpenSSH does not preserve the local argument boundaries: it joins the
+    /// remote command arguments with single spaces and the remote login shell
+    /// parses the result. Passing `sh`, `-c` and the multiline loop as three
+    /// arguments would therefore reach the remote shell as
+    /// `sh -c set -f <newline> while ...`, which runs `sh -c set` and exits
+    /// immediately. The loop must be quoted as one word.
     pub fn connect(program: &str, args: &[String], display: &str) -> Result<Self, String> {
-        let mut full: Vec<String> = Vec::with_capacity(args.len() + 3);
+        let mut full: Vec<String> = Vec::with_capacity(args.len() + 1);
         full.extend(args.iter().cloned());
-        full.push("sh".to_string());
-        full.push("-c".to_string());
-        full.push(REMOTE_LOOP.to_string());
+        full.push(format!("sh -c {}", shell_quote(REMOTE_LOOP)));
         Self::from_command(program, &full, display)
     }
 
@@ -604,25 +651,43 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
-    /// A stand-in for `ssh`: drops connection options and the destination and
-    /// runs the remote command locally (`sh -c <loop>`).
-    fn fake_ssh(dir: &Path) -> PathBuf {
+    /// A stand-in for the `ssh` client that reproduces how OpenSSH hands a
+    /// remote command to the server: connection options and the destination are
+    /// dropped, the remaining arguments are joined with single spaces into one
+    /// command string and that string is executed by the remote login shell
+    /// (`sh -c "<joined>"`). Local argument boundaries are *not* preserved,
+    /// exactly as with the real client.
+    ///
+    /// `prelude` is shell code that runs before the option parsing (it can
+    /// record `"$@"` or set up a `PATH` shim for the remote side).
+    fn fake_ssh_with(dir: &Path, prelude: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("ssh-standin");
-        let script = "#!/bin/sh\n\
-            while [ $# -gt 0 ]; do\n\
-              case \"$1\" in\n\
-                -o|-p|-S) shift 2 ;;\n\
-                -*) shift ;;\n\
-                *) shift; break ;;\n\
-              esac\n\
-            done\n\
-            exec \"$@\"\n";
+        let script = format!(
+            "#!/bin/sh\n\
+             {prelude}\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 -o|-p|-S) shift 2 ;;\n\
+                 -*) shift ;;\n\
+                 *) shift; break ;;\n\
+               esac\n\
+             done\n\
+             [ $# -gt 0 ] || exit 0\n\
+             cmd=$1\n\
+             shift\n\
+             for arg in \"$@\"; do cmd=\"$cmd $arg\"; done\n\
+             exec sh -c \"$cmd\"\n"
+        );
         std::fs::write(&path, script).expect("write stand-in");
         let mut perms = std::fs::metadata(&path).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&path, perms).unwrap();
         path
+    }
+
+    fn fake_ssh(dir: &Path) -> PathBuf {
+        fake_ssh_with(dir, ":")
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -734,6 +799,213 @@ mod tests {
             .expect("capture");
         assert_eq!(out, "");
         t.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- remote command quoting ---------------------------------------------
+
+    #[test]
+    fn shell_quote_makes_one_word_for_a_posix_shell() {
+        assert_eq!(shell_quote("plain"), "'plain'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote("a 'b' c"), "'a '\\''b'\\'' c'");
+        assert_eq!(
+            shell_quote("$HOME `id` \"x\" \\ ;"),
+            "'$HOME `id` \"x\" \\ ;'"
+        );
+        let quoted = format!("sh -c {}", shell_quote(REMOTE_LOOP));
+        assert!(quoted.starts_with("sh -c '"), "{quoted}");
+        assert!(quoted.ends_with('\''), "{quoted}");
+        assert!(
+            quoted.contains('\n'),
+            "the multiline loop stays inside the quotes"
+        );
+    }
+
+    #[test]
+    fn the_remote_command_reaches_ssh_as_one_quoted_argument() {
+        let dir = temp_dir("argv");
+        // Record what `ssh` is invoked with, before the stand-in parses it:
+        // one file per argument keeps a multiline argument intact.
+        let prelude = format!(
+            "i=0; for a in \"$@\"; do i=$((i + 1)); printf '%s' \"$a\" > \"{}/argv.$i\"; done; printf '%s' \"$#\" > \"{}/argv.count\"",
+            dir.display(),
+            dir.display()
+        );
+        let program = fake_ssh_with(&dir, &prelude);
+        let args = vec![
+            "-o".to_string(),
+            "BatchMode=yes".to_string(),
+            "user@host".to_string(),
+        ];
+        let t =
+            PersistentTransport::connect(program.to_str().unwrap(), &args, "user@host").unwrap();
+        t.ping(Duration::from_secs(10))
+            .expect("ping over the quoted remote loop");
+        t.close();
+        let count = std::fs::read_to_string(dir.join("argv.count")).unwrap();
+        assert_eq!(count, "4", "expected 4 arguments to ssh");
+        let arg = |n: usize| std::fs::read_to_string(dir.join(format!("argv.{n}"))).unwrap();
+        assert_eq!(arg(1), "-o");
+        assert_eq!(arg(2), "BatchMode=yes");
+        assert_eq!(arg(3), "user@host");
+        assert_eq!(
+            arg(4),
+            format!("sh -c {}", shell_quote(REMOTE_LOOP)),
+            "the remote command must be a single shell-quoted argument"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_quoted_form_keeps_the_protocol_stream_clean() {
+        // With the quoted command the remote loop is the only thing that talks
+        // to us: the first reply to `ping` is exactly `PONG`.
+        let dir = temp_dir("argv-clean");
+        let program = fake_ssh(&dir);
+        let args = vec!["user@host".to_string()];
+        let t =
+            PersistentTransport::connect(program.to_str().unwrap(), &args, "user@host").unwrap();
+        let lines = t
+            .request(
+                &["ping".to_string()],
+                PONG,
+                Duration::from_secs(10),
+                1 << 20,
+            )
+            .expect("ping");
+        assert_eq!(
+            lines,
+            vec![PONG.to_string()],
+            "unexpected output: {lines:?}"
+        );
+        t.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_unquoted_form_pollutes_the_protocol_stream() {
+        // Pins the defect this module had: `ssh host sh -c <loop>` reaches the
+        // remote shell as `sh -c set -f <newline> while ...`, so the shell
+        // first runs `sh -c set` - printing every shell variable into our
+        // protocol stream - and then executes the loop itself, without the
+        // `set -f` (noglob) that was meant for it. If the stand-in preserved
+        // local argument boundaries, the reply would be a plain `PONG`.
+        let dir = temp_dir("argv-broken");
+        let program = fake_ssh(&dir);
+        let mut args = vec!["user@host".to_string(), "sh".to_string(), "-c".to_string()];
+        args.push(REMOTE_LOOP.to_string());
+        let t = PersistentTransport::from_command(program.to_str().unwrap(), &args, "user@host")
+            .unwrap();
+        let lines = t
+            .request(
+                &["ping".to_string()],
+                PONG,
+                Duration::from_secs(10),
+                1 << 20,
+            )
+            .expect("the loop still answers, after the junk");
+        assert!(
+            lines.len() > 1,
+            "expected junk before PONG with the unquoted form: {lines:?}"
+        );
+        assert_eq!(lines.last().map(String::as_str), Some(PONG));
+        assert!(
+            lines.iter().any(|l| l.contains('=')),
+            "expected `set` output before PONG: {lines:?}"
+        );
+        t.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streamed_scripts_are_not_reinterpreted_by_the_remote_shell() {
+        // The collector script travels over stdin after the `run` request, so
+        // quotes, variables and substitutions inside it must reach `sh -s`
+        // unchanged (they are part of the script, not of the ssh command).
+        let dir = temp_dir("script-quote");
+        let program = fake_ssh(&dir);
+        let args = vec!["user@host".to_string()];
+        let t =
+            PersistentTransport::connect(program.to_str().unwrap(), &args, "user@host").unwrap();
+        let script = r#"printf '#single %s\n' "it's a single quote"
+printf '#sq %s\n' 'say "hi"'
+printf '#literal %s\n' '$(id -u) `id -u` $HOME ; | &'
+VAR=shellvar; printf '#var %s\n' "$VAR"
+printf '#sub %s\n' "$(printf nested)"
+printf '#end\n'
+"#;
+        let payload = t
+            .run_script(&["+topo"], script, Duration::from_secs(10), 64 * 1024)
+            .expect("run");
+        assert!(payload.contains("#single it's a single quote"), "{payload}");
+        assert!(payload.contains("#sq say \"hi\""), "{payload}");
+        assert!(
+            payload.contains("#literal $(id -u) `id -u` $HOME ; | &"),
+            "{payload}"
+        );
+        assert!(payload.contains("#var shellvar"), "{payload}");
+        assert!(payload.contains("#sub nested"), "{payload}");
+        assert!(payload.trim_end().ends_with("#end"), "{payload}");
+        t.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiple_cycles_and_a_capture_share_one_persistent_session() {
+        let dir = temp_dir("cycles");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tmux_log = dir.join("tmux-args.txt");
+        // A `tmux` on the remote PATH: records how the loop calls it and
+        // answers `capture-pane` with two raw lines.
+        stand_in(
+            &bin,
+            "tmux",
+            &format!(
+                "printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 case \"$1\" in\n\
+                   capture-pane) printf 'remote line one\\nremote line two\\n' ;;\n\
+                 esac\n",
+                tmux_log.display()
+            ),
+        );
+        let prelude = format!("PATH=\"{}:$PATH\"; export PATH", bin.display());
+        let program = fake_ssh_with(&dir, &prelude);
+        let args = vec!["user@host".to_string()];
+        let t =
+            PersistentTransport::connect(program.to_str().unwrap(), &args, "user@host").unwrap();
+        t.ping(Duration::from_secs(10)).expect("handshake");
+
+        for cycle in 0..3 {
+            let script = format!("printf '#cycle {cycle}\\n#end\\n'");
+            let payload = t
+                .run_script(
+                    &["+topo", "+gpu"],
+                    &script,
+                    Duration::from_secs(10),
+                    64 * 1024,
+                )
+                .expect("run");
+            assert!(payload.contains(&format!("#cycle {cycle}")), "{payload}");
+            assert!(payload.trim_end().ends_with("#end"), "{payload}");
+        }
+
+        let out = t
+            .capture("%3", 7, Duration::from_secs(10))
+            .expect("capture");
+        assert_eq!(out, "remote line one\nremote line two\n");
+        let logged = std::fs::read_to_string(&tmux_log).unwrap();
+        assert!(
+            logged.contains("capture-pane -p -J -t %3 -S -7"),
+            "{logged}"
+        );
+
+        t.close();
+        assert!(
+            t.ping(Duration::from_secs(2)).is_err(),
+            "the session must be closed after close()"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
