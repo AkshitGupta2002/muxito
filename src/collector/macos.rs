@@ -725,8 +725,25 @@ mod tests {
     #[test]
     fn start_key_encodes_seconds_and_microseconds() {
         assert_eq!(start_key(1_700_000_000, 250), 1_700_000_000_000_250);
-        // Microseconds never bleed into the seconds component.
-        assert_eq!(start_key(10, 2_500_000), 10_000_000);
+        // An out-of-range sub-second value is clamped by the modulo, so it can
+        // never carry into the seconds part: 10 s plus 2_500_000 us is 10 s
+        // and 500_000 us (10_500_000), not 12.5 s.
+        assert_eq!(start_key(10, 2_500_000), 10_500_000);
+        // The last microsecond of a second stays below the next second.
+        assert!(start_key(10, 999_999) < start_key(11, 0));
+    }
+
+    #[test]
+    fn start_keys_distinguish_processes_started_in_the_same_second() {
+        // Two processes starting 1 us apart in the same second have distinct
+        // keys: microsecond resolution is what PID-reuse detection relies on.
+        let a = start_key(1_700_000_000, 250);
+        let b = start_key(1_700_000_000, 251);
+        let c = start_key(1_700_000_000, 999_999);
+        let next = start_key(1_700_000_001, 0);
+        assert_eq!(b - a, 1);
+        assert!(a < b && b < c && c < next);
+        assert_ne!(a, start_key(1_700_000_001, 250));
     }
 
     #[test]

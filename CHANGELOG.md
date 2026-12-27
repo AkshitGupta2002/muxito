@@ -87,6 +87,10 @@ installers for every supported platform.
   and the kernel-allocated processor array are released again after every
   sample. Verified by unit tests for the counter conversion, the delta
   arithmetic (including rollover) and repeated sampling.
+- macOS process start keys keep their microsecond resolution; the start-key
+  test now expects the real value for an out-of-range sub-second input
+  (10 s + 2_500_000 µs is 10 s and 500_000 µs, not 10 s flat) and new tests
+  cover processes started in the same second.
 
 ### Known limitations
 
