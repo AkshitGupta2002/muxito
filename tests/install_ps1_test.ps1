@@ -86,6 +86,19 @@ try {
     $installed = Join-Path $dest 'muxito.exe'
     $installedVersion = (& $installed --version | Out-String).Trim()
     Check 'installed binary reports the version' ($installedVersion -eq "muxito $version") $installedVersion
+    # The tag (a pre-release such as v0.3.0-rc.1 for a release candidate) is
+    # derived from the archive file name when -Version is not given.
+    $releaseLine = 'Release: ' + [regex]::Escape($tag)
+    Check 'tag derived from the archive name' ($r.Output -match $releaseLine) $r.Output
+
+    # 2b. a version without the leading "v" normalises to the same tag
+    $destNoV = Join-Path $work 'bin-nov'
+    $r = Invoke-Installer @('-Version', $version, '-Archive', $zip, '-Checksum', "$zip.sha256", '-Dir', $destNoV)
+    Check 'version without v is accepted' ($r.Code -eq 0 -and $r.Output -match $releaseLine) $r.Output
+
+    # 2c. a version with characters outside the accepted set is refused
+    $r = Invoke-Installer @('-Version', 'v0.3.0/../evil')
+    Check 'invalid version is rejected' ($r.Code -ne 0 -and $r.Output -match 'invalid version') $r.Output
 
     # 3. update over an existing installation
     $before = (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash

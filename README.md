@@ -203,14 +203,14 @@ first? Download `install.ps1`, review it, then run
 
 | Option (`install.sh`) | Effect |
 | --- | --- |
-| `--version <TAG>` | install a specific release, for example `--version v0.3.0` (or `0.3.0`) |
+| `--version <TAG>` | install a specific release, for example `--version v0.3.0` (or `0.3.0`); a pre-release needs its tag, for example `v0.3.0-rc.1` |
 | `--no-gpu` | install the build without NVIDIA/NVML support (Linux) |
 | `--dir <PATH>` | install into `<PATH>` instead of `~/.local/bin` |
 | `--help` | show usage |
 
 | Option (`install.ps1`) | Effect |
 | --- | --- |
-| `-Version <TAG>` | install a specific release, for example `-Version v0.3.0` |
+| `-Version <TAG>` | install a specific release, for example `-Version v0.3.0`; a pre-release needs its tag, for example `v0.3.0-rc.1` |
 | `-Dir <PATH>` | install directory (default `%LOCALAPPDATA%\Programs\muxito`) |
 | `-AddToPath` | append the install directory to the user `PATH` |
 | `-Archive <ZIP> -Checksum <FILE>` | install from an archive that is already on disk |
@@ -233,6 +233,29 @@ curl -fsSL -o install.ps1 https://raw.githubusercontent.com/AkshitGupta2002/muxi
 notepad install.ps1
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
+
+### Pre-release versions (release candidates)
+
+Pre-release tags such as `v0.3.0-rc.1` are published as GitHub **pre-releases**:
+they are never "latest", and both installers keep installing the latest stable
+release unless the version is named explicitly. The installer scripts of a
+pre-release are available under its tag, so the installation is pinned to the
+candidate instead of `main`:
+
+```bash
+# Linux / macOS: the release candidate of 0.3.0
+curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/v0.3.0-rc.1/install.sh | sh -s -- --version v0.3.0-rc.1
+```
+
+```powershell
+# Windows (PowerShell): the release candidate of 0.3.0
+irm https://raw.githubusercontent.com/AkshitGupta2002/muxito/v0.3.0-rc.1/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.3.0-rc.1
+```
+
+`--version`/`-Version` accept the tag with or without the leading `v`. Without
+a version the installers ask GitHub for the latest **stable** release, which
+stays `v0.2.0` while 0.3.0 is a candidate.
 
 ### Manual binary download (without the script)
 

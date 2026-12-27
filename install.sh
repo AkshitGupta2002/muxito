@@ -10,7 +10,10 @@
 #   curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.sh | sh
 #
 # Options:
-#   --version <TAG>   install a specific release (for example v0.2.0)
+#   --version <TAG>   install a specific release (for example v0.2.0); a
+#                     pre-release tag such as v0.3.0-rc.1 has to be named
+#                     explicitly, because the default is the latest stable
+#                     release
 #   --no-gpu          install the build without NVIDIA/NVML support
 #   --dir <PATH>      install into PATH instead of ~/.local/bin
 #   -h, --help        show this help
@@ -63,7 +66,9 @@ Usage:
 
 Options:
   --version <TAG>   install a specific release (for example v0.2.0 or 0.2.0);
-                    default: the latest stable release
+                    default: the latest stable release. Pre-release tags such
+                    as v0.3.0-rc.1 are never picked automatically, name them
+                    here to install them
   --no-gpu          install the build without NVIDIA/NVML support
   --dir <PATH>      install directory (default: ~/.local/bin)
   -h, --help        show this help
@@ -88,7 +93,7 @@ normalise_tag() {
     esac
     case "${TAG:-}" in
         v[0-9]*) ;;
-        *) die "invalid version '$1' (expected something like v0.2.0)" ;;
+        *) die "invalid version '$1' (expected something like v0.2.0 or v0.3.0-rc.1)" ;;
     esac
 }
 

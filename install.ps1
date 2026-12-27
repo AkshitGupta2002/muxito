@@ -13,7 +13,9 @@ muxito.exe only; monitoring remote Linux hosts also needs the OpenSSH client
 ("ssh.exe"), which this script checks for and explains how to enable.
 
 .PARAMETER Version
-Install a specific release tag, for example v0.3.0. Default: the latest release.
+Install a specific release tag, for example v0.3.0 or the pre-release tag
+v0.3.0-rc.1. Default: the latest stable release (pre-releases are never picked
+automatically).
 
 .PARAMETER Dir
 Install directory. Default: %LOCALAPPDATA%\Programs\muxito.
@@ -68,8 +70,9 @@ Usage:
   .\install.ps1 -Help
 
 Options:
-  -Version <TAG>   install a specific release (for example v0.3.0);
-                   default: the latest release
+  -Version <TAG>   install a specific release (for example v0.3.0 or the
+                   pre-release tag v0.3.0-rc.1); default: the latest stable
+                   release, which never picks a pre-release automatically
   -Dir <PATH>      install directory (default: %LOCALAPPDATA%\Programs\muxito)
   -Archive <ZIP>   install from a local archive (requires -Checksum)
   -Checksum <FILE> the .sha256 file that belongs to -Archive
@@ -127,7 +130,7 @@ function Normalize-Tag([string]$Candidate) {
 $Tag = ''
 if ($Version) {
     $Tag = Normalize-Tag $Version
-    if (-not $Tag) { Fail "invalid version '$Version' (expected something like v0.3.0)" }
+    if (-not $Tag) { Fail "invalid version '$Version' (expected something like v0.3.0 or v0.3.0-rc.1)" }
 } elseif ($Archive) {
     # Derive the tag from muxito-<tag>-windows-x86_64.zip for local archives.
     $leaf = Split-Path -Leaf $Archive

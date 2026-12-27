@@ -93,7 +93,7 @@ installation untouched.
 
 | Option | Effect |
 | --- | --- |
-| `--version <TAG>` | install a specific release, for example `--version v0.3.0` (or `0.3.0`) |
+| `--version <TAG>` | install a specific release, for example `--version v0.3.0` (or `0.3.0`); a pre-release needs its tag, for example `v0.3.0-rc.1` |
 | `--no-gpu` | install the build without NVIDIA/NVML support |
 | `--dir <PATH>` | install into `<PATH>` instead of `~/.local/bin` |
 | `-h`, `--help` | show usage |
@@ -109,6 +109,30 @@ curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install
 curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.sh \
   | sh -s -- --no-gpu --dir "$HOME/bin"
 ```
+
+### Pre-release versions (release candidates)
+
+Tags with a SemVer pre-release suffix, for example `v0.3.0-rc.1`, are published
+as **GitHub pre-releases**. GitHub never marks a pre-release as "latest", so
+the installer's default (the `/releases/latest` endpoint) keeps choosing the
+latest stable release (`v0.2.0` while 0.3.0 is a candidate). To install a
+pre-release, name its tag — and take the installer from that tag so the script
+matches the release it installs:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/v0.3.0-rc.1/install.sh \
+  | sh -s -- --version v0.3.0-rc.1
+```
+
+```powershell
+# Windows: the installer of the pre-release, pinned to the same version
+irm https://raw.githubusercontent.com/AkshitGupta2002/muxito/v0.3.0-rc.1/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.3.0-rc.1
+```
+
+The archives keep the usual names (`muxito-v0.3.0-rc.1-linux-x86_64.tar.gz`,
+`…-macos-arm64.tar.gz`, `…-windows-x86_64.zip`, …) and are attached to the
+pre-release with their `.sha256` files and `SHA256SUMS`.
 
 ### Inspect before running
 

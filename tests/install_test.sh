@@ -43,6 +43,10 @@ fi
 VERSION=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$ROOT/Cargo.toml" | head -n 1)
 [ -n "$VERSION" ] || { printf 'install_test: cannot read the version from Cargo.toml\n' >&2; exit 1; }
 TAG="v$VERSION"
+# The tag follows Cargo.toml, so a release candidate (0.3.0-rc.1) makes every
+# pinned-version case below exercise a pre-release tag: the archives are named
+# muxito-v0.3.0-rc.1-<platform>[...] and `--version 0.3.0-rc.1` must normalise
+# to the same tag.
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/muxito-install-test.XXXXXX") || exit 1
 trap 'rm -rf -- "$WORK"' 0
@@ -212,6 +216,15 @@ new_case empty-version-flag
 run_installer --version=
 expect_rc 2
 expect_err "--version requires a non-empty value"
+expect_no_curl
+case_end
+
+# --- a version tag with characters outside the accepted set ---------------
+
+new_case invalid-version
+run_installer --version '../v0.3.0'
+expect_rc 1
+expect_err "invalid version"
 expect_no_curl
 case_end
 
