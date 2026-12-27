@@ -15,6 +15,7 @@
 //!   sanitization.
 
 pub mod app;
+pub mod askpass;
 pub mod cli;
 pub mod collector;
 pub mod engine;

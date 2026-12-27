@@ -272,6 +272,29 @@ impl std::fmt::Debug for PersistentTransport {
     }
 }
 
+/// Let OpenSSH delegate every interactive question to muxito's askpass helper.
+///
+/// The persistent session owns `ssh`'s stdin and stdout for the protocol and
+/// pipes its stderr for diagnostics, so OpenSSH has no way to prompt: the
+/// Win32 client waits on a console that may not exist (Git Bash/mintty, a
+/// redirected session) and the Git/MSYS2 client falls back to an empty password
+/// when it cannot open `/dev/tty`. With `SSH_ASKPASS_REQUIRE=force` (OpenSSH
+/// 8.4+) OpenSSH calls `$SSH_ASKPASS` instead - for passwords, key
+/// passphrases and the host-key confirmation question - and muxito's own
+/// binary ([`crate::askpass`]) answers it on the user's terminal.
+///
+/// An `SSH_ASKPASS` that is already set in the environment is left alone, so a
+/// user-supplied askpass helper (or the automated SSH tests) keeps working.
+fn configure_askpass(cmd: &mut Command) {
+    if std::env::var_os("SSH_ASKPASS").is_none() {
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("SSH_ASKPASS", exe);
+            cmd.env(crate::askpass::MARKER_ENV, "1");
+        }
+    }
+    cmd.env("SSH_ASKPASS_REQUIRE", "force");
+}
+
 /// Spawn `program` with exactly `args` and attach pipes for the protocol.
 ///
 /// stdout carries the request/response protocol, stdin carries the requests,
@@ -285,6 +308,7 @@ fn spawn_session(program: &str, args: &[String]) -> Result<Session, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_askpass(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to run {program}: {e}"))?;
@@ -1006,6 +1030,44 @@ printf '#end\n'
             t.ping(Duration::from_secs(2)).is_err(),
             "the session must be closed after close()"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- askpass environment ------------------------------------------------
+
+    #[test]
+    fn the_ssh_child_is_told_to_use_the_askpass_helper() {
+        let dir = temp_dir("askpass-env");
+        let log = dir.join("env.txt");
+        let prelude = format!(
+            "{{ printf 'SSH_ASKPASS=%s\\n' \"${{SSH_ASKPASS:-}}\"; \
+               printf 'SSH_ASKPASS_REQUIRE=%s\\n' \"${{SSH_ASKPASS_REQUIRE:-}}\"; \
+               printf 'MUXITO_SSH_ASKPASS=%s\\n' \"${{MUXITO_SSH_ASKPASS:-}}\"; }} > \"{}\"",
+            log.display()
+        );
+        let program = fake_ssh_with(&dir, &prelude);
+        let args = vec!["user@host".to_string()];
+        let t =
+            PersistentTransport::connect(program.to_str().unwrap(), &args, "user@host").unwrap();
+        t.ping(Duration::from_secs(10)).expect("ping");
+        t.close();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("SSH_ASKPASS_REQUIRE=force"), "{text}");
+        let askpass = text
+            .lines()
+            .find_map(|l| l.strip_prefix("SSH_ASKPASS="))
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            !askpass.is_empty(),
+            "an askpass helper must be named: {text}"
+        );
+        if std::env::var_os("SSH_ASKPASS").is_none() {
+            // Not overridden by the user: muxito itself is the helper.
+            assert!(text.contains("MUXITO_SSH_ASKPASS=1"), "{text}");
+            let exe = std::env::current_exe().unwrap();
+            assert_eq!(std::path::Path::new(&askpass), exe.as_path(), "{text}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
