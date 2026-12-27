@@ -20,12 +20,14 @@ installers for every supported platform.
   `collector::linux`; NVML is compiled only for Linux targets.
 - **Native macOS local collector** (`collector::macos`): processes through
   `proc_listallpids`/`proc_pidinfo` (ppid, name, state, start time, cumulative
-  CPU time in nanoseconds, resident bytes, thread count), host CPU through
-  `sysctl(KERN_CPTIME/KERN_CPTIME2)` per core and aggregate, memory through
-  `hw.memsize`, `vm.page_*` and `vm.swapusage`, load average, hostname/kernel
-  and the distribution name from `SystemVersion.plist`. No subprocesses, no
-  root, no privacy prompts; compile-time layout assertions guard the FFI
-  structs. Apple Silicon and Intel macos builds.
+  CPU time in nanoseconds, resident bytes, thread count), host CPU through Mach
+  (`host_statistics(HOST_CPU_LOAD_INFO)` for the aggregate and
+  `host_processor_info(PROCESSOR_CPU_LOAD_INFO)` per core, with 32-bit
+  rollover-safe accumulation), memory through `hw.memsize`, `vm.page_*` and
+  `vm.swapusage`, load average, hostname/kernel and the distribution name from
+  `SystemVersion.plist`. No subprocesses, no root, no privacy prompts;
+  compile-time layout assertions guard the FFI structs. Apple Silicon and Intel
+  macOS builds.
 - **Native Windows executable** (`x86_64-pc-windows-msvc`): remote monitoring
   of Linux hosts over SSH (`--host`, `--hosts`, `--port`, custom per-host
   ports, multi-host dashboards, previews, search, JSON output). Local
@@ -71,6 +73,20 @@ installers for every supported platform.
 - Linux installer: unknown platforms now point Windows users at `install.ps1`;
   `--no-gpu` on macOS explains that there is only one macOS build.
 - Version 0.3.0.
+
+### Fixed
+
+- **macOS host CPU statistics** on Apple Silicon: the counters are now read
+  through `host_statistics(HOST_CPU_LOAD_INFO)` and
+  `host_processor_info(PROCESSOR_CPU_LOAD_INFO)` instead of
+  `sysctl(KERN_CPTIME/KERN_CPTIME2)`, whose `long[CPUSTATES]` layout Apple
+  Silicon does not return (the read failed, so host CPU showed as N/A and the
+  macOS capability test failed). Per-state deltas are taken with
+  `wrapping_sub` and accumulated, so the 32-bit `natural_t` counters stay
+  monotonic across a rollover and across CPU-topology changes; the host port
+  and the kernel-allocated processor array are released again after every
+  sample. Verified by unit tests for the counter conversion, the delta
+  arithmetic (including rollover) and repeated sampling.
 
 ### Known limitations
 

@@ -368,7 +368,7 @@ mod tests {
     }
 
     /// Capability regression test for macOS: local monitoring is supported and
-    /// the dispatch reaches the libproc/sysctl backend. `HostSample::default()`
+    /// the dispatch reaches the libproc/Mach backend. `HostSample::default()`
     /// (the unsupported fallback) has no processes, no memory and
     /// `ticks_per_sec == 0`, so this fails if the macOS dispatch is missing.
     #[cfg(target_os = "macos")]
@@ -379,7 +379,13 @@ mod tests {
         assert!(!hs.processes.is_empty(), "libproc returned no processes");
         assert!(hs.mem.total_kb > 0, "hw.memsize was not read");
         assert_eq!(hs.ticks_per_sec, 1_000_000_000, "macOS CPU time is ns");
-        assert!(hs.cpu.is_some(), "KERN_CPTIME was not read");
+        let cpu = hs
+            .cpu
+            .as_ref()
+            .expect("Mach host CPU statistics were not read");
+        assert!(cpu.total > 0, "host CPU counters were empty");
+        assert!(cpu.idle <= cpu.total, "idle exceeds total");
+        assert_eq!(cpu.per_core.len(), cpu_count(), "per-core counters missing");
         assert!(cpu_count() >= 1, "CPU count probe failed");
         assert!(!facts().hostname_or_localhost().is_empty());
     }

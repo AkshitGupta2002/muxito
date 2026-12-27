@@ -186,10 +186,10 @@ sample; the terminal stays responsive throughout.
   `muxito --host user@server.example.com`. Remote hosts are reached through
   one persistent SSH session per host; if it drops, restart muxito to
   reconnect.
-- **macOS**: local monitoring uses libproc/sysctl without root or privacy
-  prompts. Processes whose task info is not readable by your user are
-  skipped (no zero values are shown). There are no local GPU metrics; remote
-  Linux GPU metrics still work through `nvidia-smi`.
+- **macOS**: local monitoring uses libproc, Mach host statistics and sysctl
+  without root or privacy prompts. Processes whose task info is not readable
+  by your user are skipped (no zero values are shown). There are no local GPU
+  metrics; remote Linux GPU metrics still work through `nvidia-smi`.
 - **Linux ARM64**: no prebuilt archive in 0.3.0; build from source.
 
 ## Meaning of `N/A`
