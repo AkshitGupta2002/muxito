@@ -101,6 +101,18 @@ installers for every supported platform.
   test and that script reads Linux `/proc`. Session discovery, id namespacing,
   previews, the SSH command line and the control-socket cleanup still run on
   macOS.
+- `install.sh` now recognises an existing macOS installation as muxito's: the
+  "does not look like a muxito binary" guard accepted only the ELF magic, so
+  updating a macOS install was always refused. The Mach-O 64-bit
+  little-endian magic and the universal-binary magics are accepted as well;
+  any other file, or a binary that does not mention muxito, is still left
+  untouched.
+- `tests/install_test.sh` on macOS: the path-traversal archive is built with a
+  portable `tar -P ../...` member instead of GNU tar's `--transform` (the case
+  reports a skip if the local tar will not store such a name), the glibc
+  comparison case reports a skip on hosts without glibc (`getconf
+  GNU_LIBC_VERSION` / `ldd`), and a new `update-existing-macho` case covers the
+  Mach-O replacement on every platform.
 
 ### Known limitations
 
