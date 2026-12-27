@@ -389,20 +389,40 @@ OpenSSH's multiplexing options do not exist in the native Windows client,
 so 0.3.0 adds `collector::ssh_persistent`, used when `cfg(not(unix))`:
 
 - One `ssh -T -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o
-  ConnectTimeout=10 [-p PORT] <dest> sh -c <loop>` process per host, started
-  in `ensure_master()` before the dashboard enters raw mode so OpenSSH can
-  prompt interactively.
-- The remote loop is a fixed POSIX `sh` script with `set -f`. Requests:
-  `run <flags>` + script lines + `__MUXITO_SCRIPT_END__` -> payload ending in
-  `#end`; `cap %N <lines>` -> `D `-prefixed captured lines then `E`; `ping` ->
-  `PONG`; `quit` -> loop exits.
+  ConnectTimeout=10 [-p PORT] <dest> "sh -c '<loop>'"` process per host,
+  started in `ensure_master()` before the dashboard enters raw mode.
+- The remote loop is a fixed POSIX `sh` script with `set -f`, sent as **one
+  shell-quoted argument** (`sh -c '<loop>'`, `'` written as `'\''`). OpenSSH
+  joins the remote command arguments with single spaces and the remote login
+  shell reparses the result, so `ssh host sh -c <loop>` would arrive as
+  `sh -c set -f <newline> while ...`: the shell would run `sh -c set` (printing
+  shell variables into the protocol stream) and then run the loop itself
+  without `set -f`. Requests: `run <flags>` + script lines +
+  `__MUXITO_SCRIPT_END__` -> payload ending in `#end`; `cap %N <lines>` ->
+  `D `-prefixed captured lines then `E`; `ping` -> `PONG`; `quit` -> loop
+  exits.
 - Client-side validation: flags are `+topo`/`+gpu` only, pane ids must be
   `%<digits>`, line counts numeric; the script is streamed, never
   interpolated into the command line.
+- Diagnostics: `ssh`'s stderr is piped to a reader thread that keeps the last
+  few sanitized lines (escape sequences stripped, bounded length and count).
+  Failures report the exit status and those lines, for example `ssh connection
+  to u@h closed (exit status 255): u@h: Permission denied
+  (password,publickey).`; the tail never reaches the TUI raw.
+- Authentication: the session owns stdin/stdout, so OpenSSH cannot prompt on
+  its own (the Win32 client blocks on a console that may not exist, the
+  Git/MSYS2 client sends an empty password when `/dev/tty` is unreachable).
+  The transport sets `SSH_ASKPASS=<muxito>` + `SSH_ASKPASS_REQUIRE=force` and
+  `MUXITO_SSH_ASKPASS=1`; started that way muxito prompts on the user's
+  terminal with echo off (`src/askpass.rs`: CONIN$/CONOUT$ on Windows,
+  `/dev/tty` on Unix) and prints only the answer to OpenSSH. Password, key
+  passphrase and host-key confirmation use the same path; `BatchMode` stays
+  off and an `SSH_ASKPASS` from the environment is left untouched.
 - Limits: 200,000 lines and the same 8 MiB / 2 MiB byte caps as the Unix
   transport, per-request timeouts (cycle timeout on `run`, 5 s on `cap`).
   A timeout or closed pipe kills the child and marks the session broken;
-  later requests fail fast with "restart muxito to reconnect".
+  later requests fail fast with "restart muxito to reconnect". The original
+  connection error is kept for those later requests (`SshTarget::transport`).
 - Tests: four Unix unit tests drive the protocol against a local `sh`
   stand-in for `ssh`; the Windows build is compile-checked in CI.
 

@@ -10,3 +10,5 @@
 # Logs, capture dumps and tmux sockets from local runs
 *.log
 *.sock
+__pycache__/
+*.pyc

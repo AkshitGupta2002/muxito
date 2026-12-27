@@ -295,6 +295,35 @@ fn configure_askpass(cmd: &mut Command) {
     cmd.env("SSH_ASKPASS_REQUIRE", "force");
 }
 
+/// Whether the executable was momentarily busy (`ETXTBSY`).
+///
+/// This happens when the program file is being written while it is executed:
+/// a package manager replacing `ssh` at that moment, or a fork that inherited
+/// the descriptor of a script that is still being written.
+#[cfg(unix)]
+fn is_text_file_busy(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(26) // ETXTBSY on Linux and macOS
+}
+
+#[cfg(not(unix))]
+fn is_text_file_busy(_e: &std::io::Error) -> bool {
+    false
+}
+
+/// Spawn `cmd`, retrying briefly while the program file is busy.
+fn spawn_child(cmd: &mut Command, program: &str) -> Result<Child, String> {
+    for attempt in 0..20 {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if is_text_file_busy(&e) && attempt < 19 => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("failed to run {program}: {e}")),
+        }
+    }
+    Err(format!("failed to run {program}: still busy"))
+}
+
 /// Spawn `program` with exactly `args` and attach pipes for the protocol.
 ///
 /// stdout carries the request/response protocol, stdin carries the requests,
@@ -309,9 +338,7 @@ fn spawn_session(program: &str, args: &[String]) -> Result<Session, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_askpass(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to run {program}: {e}"))?;
+    let mut child = spawn_child(&mut cmd, program)?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let (tx, rx) = mpsc::channel();

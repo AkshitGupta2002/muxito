@@ -32,6 +32,8 @@ src/
 │   ├── ssh.rs              SshTarget, SshCollector, embedded remote script
 │   └── ssh_persistent.rs   one-session framed transport for platforms without
 │                           OpenSSH multiplexing (Windows)
+├── askpass.rs              SSH_ASKPASS helper mode: prompts for passwords,
+│                           key passphrases and host-key confirmation
 ├── engine/
 │   ├── mod.rs              pure, I/O-free logic
 │   ├── attribution.rs      PID -> pane attribution (nearest pane root, exclusions)
@@ -236,9 +238,13 @@ declared for `cfg(target_os = "linux")` and the GPU sampler reports
 Remote GPU data always comes from the remote host's `nvidia-smi`.
 
 SSH transport: Unix uses OpenSSH multiplexing (`ControlMaster` /
-`ControlPath`); Windows uses `ssh_persistent` (one `ssh` process per host
-speaking a line-framed `run`/`cap`/`ping`/`quit` protocol) — see
-[ssh-architecture.md](ssh-architecture.md).
+`ControlPath`); Windows uses `ssh_persistent` (one `ssh -T` process per host
+speaking a line-framed `run`/`cap`/`ping`/`quit` protocol over stdin/stdout,
+with stderr drained into a bounded diagnostics tail and OpenSSH's interactive
+questions answered through the `askpass` helper mode of the binary) — see
+[ssh-architecture.md](ssh-architecture.md). The remote loop is passed as one
+shell-quoted argument (`sh -c '<loop>'`) because OpenSSH joins remote command
+arguments before the remote shell parses them.
 
 ## Data model notes
 

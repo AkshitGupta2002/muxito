@@ -186,6 +186,16 @@ sample; the terminal stays responsive throughout.
   `muxito --host user@server.example.com`. Remote hosts are reached through
   one persistent SSH session per host; if it drops, restart muxito to
   reconnect.
+  The SSH password, a key passphrase and the host-key fingerprint question are
+  asked by muxito itself before the dashboard starts (echo is off; the
+  fingerprint is still OpenSSH's, and answering `no` aborts the connection).
+  Muxito sets `SSH_ASKPASS`/`SSH_ASKPASS_REQUIRE=force` for its `ssh` child for
+  that; an `SSH_ASKPASS` you set yourself is left untouched.
+  When a connection fails, the host shows `No sample received` together with
+  OpenSSH's own message (for example `Permission denied (password,publickey).`,
+  `Host key verification failed.` or `Connection refused`); that is different
+  from a reachable host that simply runs no tmux sessions
+  (`no tmux sessions found on <host>`).
 - **macOS**: local monitoring uses libproc, Mach host statistics and sysctl
   without root or privacy prompts. Processes whose task info is not readable
   by your user are skipped (no zero values are shown). There are no local GPU
