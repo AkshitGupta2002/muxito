@@ -5,6 +5,11 @@ name: Release
 # ubuntu-22.04), macOS arm64 (native) and x86_64 (cross-compiled on the arm64
 # runner), and Windows x86_64. Attaches SHA-256 checksums and creates (or
 # updates) the matching GitHub Release. Nothing is published to crates.io.
+#
+# Pre-release tags (a SemVer pre-release suffix, for example v0.3.0-rc.1) are
+# published as GitHub pre-releases: they get `--prerelease --latest=false`, so
+# the newest stable release stays "latest" and the installers, which ask
+# GitHub for /releases/latest, keep installing the stable release.
 on:
   push:
     tags: ["v*"]
@@ -138,6 +143,10 @@ jobs:
             echo "macOS archives need macOS 11 or newer; they are unsigned and not"
             echo "notarised, so Gatekeeper may ask for confirmation on first launch."
             echo
+            echo "To install (or reinstall) exactly this version later:"
+            echo
+            echo "     curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${VERSION}/install.sh | sh -s -- --version ${VERSION}"
+            echo
             echo "Documentation: README.md, CHANGELOG.md; full manual in the repository"
             echo "under docs/user-manual.md. Licence: MIT (see LICENSE)."
           } > "dist/$NAME/INSTALL.txt"
@@ -170,6 +179,10 @@ jobs:
             "     irm https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.ps1 | iex"
             ""
             "4. Check the installation:  muxito --version    # muxito $($env:VERSION.TrimStart('v'))"
+            ""
+            "To install (or reinstall) exactly this version later:"
+            "     irm https://raw.githubusercontent.com/${{ github.repository }}/$($env:VERSION)/install.ps1 -OutFile install.ps1"
+            "     powershell -ExecutionPolicy Bypass -File install.ps1 -Version $($env:VERSION)"
             ""
             "Windows support is remote-only in 0.3.0: use muxito --host user@server ..."
             "to monitor Linux hosts over SSH (an OpenSSH client is required)."
@@ -213,7 +226,28 @@ jobs:
           cat dist/SHA256SUMS
           ls -l dist
 
-      - name: Extract release notes from CHANGELOG.md
+      - name: Classify the tag (pre-release or stable)
+        id: channel
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          # A SemVer pre-release suffix starts with a hyphen (v0.3.0-rc.1);
+          # everything else is a stable release. GitHub keeps the newest
+          # stable release as "latest" and never promotes a pre-release.
+          case "$version" in
+            *-*)
+              echo "prerelease=true" >> "$GITHUB_OUTPUT"
+              echo "$GITHUB_REF_NAME is a pre-release"
+              ;;
+            *)
+              echo "prerelease=false" >> "$GITHUB_OUTPUT"
+              echo "$GITHUB_REF_NAME is a stable release"
+              ;;
+          esac
+
+      - name: Write the release notes
+        env:
+          PRERELEASE: ${{ steps.channel.outputs.prerelease }}
         run: |
           set -eu
           version="${GITHUB_REF_NAME#v}"
@@ -221,23 +255,56 @@ jobs:
             index($0, "## [" ver "]") == 1 { found = 1; next }
             found && index($0, "## [") == 1 { exit }
             found { print }
-          ' CHANGELOG.md > release-notes.md
-          if [ ! -s release-notes.md ]; then
+          ' CHANGELOG.md > changelog-notes.md
+          if [ ! -s changelog-notes.md ]; then
             echo "no CHANGELOG.md section for $version" >&2
             exit 1
           fi
+          : > release-notes.md
+          if [ "$PRERELEASE" = "true" ]; then
+            {
+              echo "> **Pre-release: \`$GITHUB_REF_NAME\`.** This is a release"
+              echo "> candidate for manual acceptance testing, not a stable release."
+              echo "> The latest stable release stays unchanged, and both installers"
+              echo "> keep choosing it unless this version is requested explicitly:"
+              echo ">"
+              echo "> - Linux/macOS:"
+              echo ">   \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/install.sh | sh -s -- --version ${GITHUB_REF_NAME}\`"
+              echo "> - Windows (PowerShell):"
+              echo ">   \`irm https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/install.ps1 -OutFile install.ps1\`"
+              echo ">   then \`powershell -ExecutionPolicy Bypass -File install.ps1 -Version ${GITHUB_REF_NAME}\`"
+              echo
+            } >> release-notes.md
+          fi
+          cat changelog-notes.md >> release-notes.md
 
       - name: Create or update the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ steps.channel.outputs.prerelease }}
         run: |
           set -eu
           TAG="$GITHUB_REF_NAME"
+          if [ "$PRERELEASE" = "true" ]; then
+            # Never mark a pre-release as the latest release.
+            channel_args="--prerelease --latest=false"
+            edit_args="--prerelease --latest=false"
+          else
+            channel_args="--latest=true"
+            edit_args="--prerelease=false --latest=true"
+          fi
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
+            # shellcheck disable=SC2086
+            gh release edit "$TAG" $edit_args
           else
+            # shellcheck disable=SC2086
             gh release create "$TAG" \
               --title "muxito $TAG" \
               --notes-file release-notes.md \
+              $channel_args \
               dist/*
           fi
+          gh release view "$TAG" --json tagName,isPrerelease,url \
+            --jq '"release \(.tagName): prerelease=\(.isPrerelease) \(.url)"'
+          gh release list --limit 5

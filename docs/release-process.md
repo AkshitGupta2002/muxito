@@ -69,6 +69,7 @@ cargo test --locked
 cargo test --locked --no-default-features
 cargo build --locked --release
 sh tests/install_test.sh                     # Unix installer
+sh tests/release_test.sh                     # version, tag, channel, asset names
 cargo check --locked --all-targets --target x86_64-pc-windows-msvc
 cargo check --locked --all-targets --target aarch64-apple-darwin
 cargo check --locked --all-targets --target x86_64-apple-darwin
@@ -108,6 +109,43 @@ them to the GitHub Release for the tag. Nothing is pushed to crates.io.
 
 After the release, merge `main` back into `develop` so the version bump and
 release notes are not lost.
+
+### Release candidates (pre-release tags)
+
+A release candidate is published from the release branch, before `main` is
+touched, so the final release can wait for the manual acceptance tests:
+
+1. Stay on `release/vX.Y.Z` and set `Cargo.toml` and `Cargo.lock` to a SemVer
+   pre-release version, for example `0.3.0-rc.1`.
+2. Give `CHANGELOG.md` a section `## [X.Y.Z-rc.N] - <date>`: the release
+   workflow uses exactly that section as the release notes and fails when it is
+   missing (`tests/release_test.sh` checks this too). Record what the automated
+   CI runs cover, what is only cross-compiled, and which manual checks are
+   still pending.
+3. Run the local gate; push the release branch and wait for all six CI jobs.
+4. Tag the release branch and push the tag (never move or reuse a candidate
+   tag; the next candidate is `-rc.N+1`):
+
+   ```bash
+   git tag -a vX.Y.Z-rc.N -m "muxito X.Y.Z-rc.N"
+   git push origin vX.Y.Z-rc.N        # starts .github/workflows/release.yml
+   ```
+
+5. A tag whose version contains a hyphen is a pre-release: the workflow runs
+   `gh release create --prerelease --latest=false` (and
+   `gh release edit --prerelease --latest=false` when the release already
+   exists), so the newest stable release stays "latest". Both installers ask
+   GitHub for `/releases/latest`, which never returns a pre-release, so the
+   default installation keeps choosing the stable release. The generated
+   release notes start with a pre-release banner that names the explicit
+   install commands and uses the installer scripts of the tag itself
+   (`raw.githubusercontent.com/<owner>/<repo>/<tag>/install.sh` / `install.ps1`).
+6. Installing the candidate requires naming it: `--version vX.Y.Z-rc.N` on
+   Linux/macOS, `-Version vX.Y.Z-rc.N` on Windows (with or without the `v`).
+
+After acceptance, finish the release on the same branch: set the version to
+`X.Y.Z`, make the changelog section `## [X.Y.Z] - <date>`, re-run the gate,
+merge into `main` and tag `vX.Y.Z` as described above.
 
 ## Maintaining an older release line
 

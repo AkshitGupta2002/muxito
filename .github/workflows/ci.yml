@@ -82,6 +82,10 @@ jobs:
       # curl, so no network and no published release are involved.
       - name: Test install.sh
         run: sh tests/install_test.sh
+      # Version, tag, pre-release channel and archive names must agree between
+      # Cargo.toml, the release workflow, the installers and CHANGELOG.md.
+      - name: Release metadata checks
+        run: sh tests/release_test.sh
 
   build-release:
     name: Linux x86_64 release-candidate binaries
