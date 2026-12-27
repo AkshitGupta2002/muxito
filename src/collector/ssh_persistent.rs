@@ -379,9 +379,9 @@ fn spawn_session(program: &str, args: &[String]) -> Result<Session, String> {
 }
 
 impl PersistentTransport {
-    /// Start an SSH session: the spawned command is
-    /// `program <args> "sh -c '<loop>'"`, i.e. the user's `ssh` with its
-    /// options and destination followed by one shell-quoted remote command.
+    /// The complete argument vector handed to `ssh`: the target's options,
+    /// custom port and destination, followed by the one shell-quoted remote
+    /// command.
     ///
     /// OpenSSH does not preserve the local argument boundaries: it joins the
     /// remote command arguments with single spaces and the remote login shell
@@ -389,10 +389,18 @@ impl PersistentTransport {
     /// arguments would therefore reach the remote shell as
     /// `sh -c set -f <newline> while ...`, which runs `sh -c set` and exits
     /// immediately. The loop must be quoted as one word.
-    pub fn connect(program: &str, args: &[String], display: &str) -> Result<Self, String> {
+    pub(crate) fn connect_args(args: &[String]) -> Vec<String> {
         let mut full: Vec<String> = Vec::with_capacity(args.len() + 1);
         full.extend(args.iter().cloned());
         full.push(format!("sh -c {}", shell_quote(REMOTE_LOOP)));
+        full
+    }
+
+    /// Start an SSH session: the spawned command is
+    /// `program <args> "sh -c '<loop>'"`, i.e. the user's `ssh` with its
+    /// options and destination followed by one shell-quoted remote command.
+    pub fn connect(program: &str, args: &[String], display: &str) -> Result<Self, String> {
+        let full = Self::connect_args(args);
         Self::from_command(program, &full, display)
     }
 

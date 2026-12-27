@@ -292,6 +292,32 @@ impl SshTarget {
         }
     }
 
+    /// Arguments for the persistent `ssh -T` session used where OpenSSH has no
+    /// `ControlMaster` (native Windows): server-alive options, the custom port
+    /// when one is set, and then the destination `[user@]host`.
+    ///
+    /// The destination must be the display-only `user@host:port` *without* the
+    /// port suffix: OpenSSH parses the first non-option argument as the
+    /// hostname, so `user@host:2222` (or, worse, a missing destination that
+    /// lets the remote command take its place) fails with "hostname contains
+    /// invalid characters". The port travels in `-p`. The quoted remote
+    /// command is appended by `PersistentTransport::connect`.
+    #[cfg(any(not(unix), test))]
+    fn persistent_session_args(destination: &str, port: Option<u16>) -> Vec<String> {
+        let mut a = vec![
+            "-T".to_string(),
+            "-o".to_string(),
+            "ServerAliveInterval=30".to_string(),
+            "-o".to_string(),
+            "ServerAliveCountMax=3".to_string(),
+            "-o".to_string(),
+            "ConnectTimeout=10".to_string(),
+        ];
+        a.extend(Self::port_args(port));
+        a.push(destination.to_string());
+        a
+    }
+
     /// Arguments for worker calls (metrics cycle, pane previews): non
     /// interactive (`BatchMode=yes`) and multiplexed through the master.
     #[cfg(unix)]
@@ -475,23 +501,14 @@ impl SshTarget {
 
 #[cfg(not(unix))]
 impl SshTarget {
-    /// Options for the persistent session: `-T` (no pseudo-terminal) and
-    /// server-alive probes; no `BatchMode` here because the first connection
-    /// may need an interactive password/passphrase/host-key prompt, and no
+    /// Options, custom port and destination for the persistent session: `-T`
+    /// (no pseudo-terminal) and server-alive probes; no `BatchMode` here
+    /// because the first connection may need an interactive
+    /// password/passphrase/host-key prompt, and no
     /// `ControlMaster`/`ControlPath` because native Windows OpenSSH has no
     /// multiplexing.
     fn session_args(&self) -> Vec<String> {
-        let mut a = vec![
-            "-T".to_string(),
-            "-o".to_string(),
-            "ServerAliveInterval=30".to_string(),
-            "-o".to_string(),
-            "ServerAliveCountMax=3".to_string(),
-            "-o".to_string(),
-            "ConnectTimeout=10".to_string(),
-        ];
-        a.extend(Self::port_args(self.port));
-        a
+        Self::persistent_session_args(&self.destination, self.port)
     }
 
     fn transport(&self) -> Result<PersistentTransport, String> {
@@ -1181,5 +1198,332 @@ mod tests {
             missing_session_error("u@hpc", None),
             "no ssh session to u@hpc yet"
         );
+    }
+
+    // --- persistent (Windows) session: the complete ssh argument vector -----
+    //
+    // `SshTarget::persistent_session_args` is the exact builder the Windows
+    // `SshTarget::session_args()` uses, and `PersistentTransport::connect_args`
+    // appends the one shell-quoted remote command exactly as `connect()` does.
+    // These tests therefore cover the Windows connection path on every
+    // platform.
+
+    /// The full argv a persistent `ssh` receives, with the remote command
+    /// replaced by a placeholder so the ssh arguments can be compared exactly.
+    fn expected_persistent_argv(destination: &str, port: Option<u16>) -> Vec<String> {
+        let mut argv = vec![
+            "-T".to_string(),
+            "-o".to_string(),
+            "ServerAliveInterval=30".to_string(),
+            "-o".to_string(),
+            "ServerAliveCountMax=3".to_string(),
+            "-o".to_string(),
+            "ConnectTimeout=10".to_string(),
+        ];
+        if let Some(p) = port {
+            argv.push("-p".to_string());
+            argv.push(p.to_string());
+        }
+        // The host OpenSSH connects to, then the one quoted remote command.
+        argv.push(destination.to_string());
+        argv.push("<remote command>".to_string());
+        argv
+    }
+
+    /// Assert the complete argument vector of a persistent session.
+    fn assert_persistent_argv(destination: &str, port: Option<u16>) {
+        let argv = crate::collector::ssh_persistent::PersistentTransport::connect_args(
+            &SshTarget::persistent_session_args(destination, port),
+        );
+        let expected = expected_persistent_argv(destination, port);
+        assert_eq!(
+            argv.len(),
+            expected.len(),
+            "ssh argv length for {destination}: {argv:?}"
+        );
+        assert_eq!(
+            argv[..argv.len() - 1],
+            expected[..expected.len() - 1],
+            "ssh arguments for {destination}: {argv:?}"
+        );
+        let remote = argv.last().expect("remote command");
+        assert!(
+            remote.starts_with("sh -c '") && remote.ends_with('\''),
+            "the remote command must be one shell-quoted argument: {remote:?}"
+        );
+        // The destination is the last ssh argument before the remote command.
+        assert_eq!(
+            argv[argv.len() - 2],
+            destination,
+            "the destination must be the last ssh argument: {argv:?}"
+        );
+        // ... and it never carries the display-only port suffix.
+        if let Some(p) = port {
+            assert_ne!(
+                argv[argv.len() - 2],
+                format!("{destination}:{p}"),
+                "the port belongs in -p only: {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn persistent_session_argv_without_a_port_ends_with_the_destination() {
+        assert_persistent_argv("user@server.example.com", None);
+        assert_persistent_argv("workstation", None);
+    }
+
+    #[test]
+    fn persistent_session_argv_with_a_custom_port_puts_the_destination_last() {
+        assert_persistent_argv("user@workstation.example", Some(54322));
+        assert_persistent_argv("user@server.example.com", Some(2222));
+        // An IPv6 destination keeps its own colons; the port travels in -p.
+        assert_persistent_argv("::1", Some(2222));
+    }
+
+    #[test]
+    fn persistent_session_argv_is_built_per_host() {
+        for (destination, port) in [
+            ("alpha", None),
+            ("user@beta", Some(2200)),
+            ("gamma.example.com", Some(2222)),
+            ("u@hpc", Some(2200)),
+        ] {
+            assert_persistent_argv(destination, port);
+        }
+    }
+
+    /// `--host`/`--hosts`/`--port` produce `[user@]host` destinations (never
+    /// `host:port`) and a complete, valid persistent argv for each of them.
+    #[test]
+    fn cli_hosts_produce_a_valid_persistent_ssh_argv() {
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from([
+            "muxito",
+            "--hosts",
+            "workstation,akshit@workstation.example:54322,hpc",
+            "--port",
+            "2222",
+        ])
+        .expect("parse the host arguments");
+        let settings = cli.settings().expect("settings");
+        let mut seen: Vec<(String, Option<u16>, String)> = Vec::new();
+        for target in &settings.targets {
+            let crate::cli::HostTarget::Ssh {
+                destination,
+                port,
+                display,
+                ..
+            } = target
+            else {
+                panic!("expected only remote targets, got {target:?}");
+            };
+            // The destination is the host name as OpenSSH expects it; `display`
+            // is the human-readable form that carries the port.
+            assert!(
+                destination == "workstation"
+                    || destination == "akshit@workstation.example"
+                    || destination == "hpc",
+                "unexpected destination {destination}"
+            );
+            assert!(!destination.contains(":2222") && !destination.contains(":54322"));
+            assert_persistent_argv(destination, *port);
+            // The argv never carries the display-only `user@host:port` form.
+            let argv = crate::collector::ssh_persistent::PersistentTransport::connect_args(
+                &SshTarget::persistent_session_args(destination, *port),
+            );
+            assert_ne!(*display, argv[argv.len() - 2], "{argv:?}");
+            seen.push((destination.clone(), *port, display.clone()));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    "workstation".to_string(),
+                    Some(2222),
+                    "workstation:2222".to_string()
+                ),
+                (
+                    "akshit@workstation.example".to_string(),
+                    Some(54322),
+                    "akshit@workstation.example:54322".to_string()
+                ),
+                ("hpc".to_string(), Some(2222), "hpc:2222".to_string()),
+            ]
+        );
+    }
+}
+
+/// Windows only: the argument vector produced by the real connection path
+/// (`SshTarget::new` → `session_args()` → `PersistentTransport::connect()`),
+/// captured by starting a PowerShell recording stub instead of `ssh`.
+#[cfg(all(test, not(unix)))]
+mod windows_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "muxito-win-ssh-{tag}-{}-{}",
+            std::process::id(),
+            crate::model::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// How the recording stub writes one argument (a newline would otherwise
+    /// split the argument over several lines of the log).
+    fn record_line(arg: &str) -> String {
+        arg.replace('\r', "\\r").replace('\n', "\\n")
+    }
+
+    /// Run the real connection path with `powershell.exe -File <stub>` as the
+    /// program so the stub records the complete argument vector of the
+    /// persistent session (options, port, destination and the quoted remote
+    /// command appended by `PersistentTransport::connect`).
+    fn recorded_connect_argv(target: &SshTarget, dir: &Path) -> Vec<String> {
+        let stub = dir.join("record.ps1");
+        let log = dir.join("argv.txt");
+        let _ = std::fs::remove_file(&log);
+        std::fs::write(
+            &stub,
+            format!(
+                "$ErrorActionPreference = 'Stop'\n\
+                 $lines = foreach ($a in $args) {{ $a -replace \"`r\", '\\r' -replace \"`n\", '\\n' }}\n\
+                 Set-Content -LiteralPath '{}' -Value @($lines) -Encoding ASCII\n",
+                log.display()
+            ),
+        )
+        .expect("write the recording stub");
+        let mut argv = vec![
+            "-NoProfile".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-File".to_string(),
+            stub.display().to_string(),
+        ];
+        argv.extend(target.session_args());
+        let transport = PersistentTransport::connect("powershell.exe", &argv, &target.display)
+            .expect("spawn the recording stub");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !log.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        transport.close();
+        std::fs::read_to_string(&log)
+            .expect("the stub recorded the arguments")
+            .lines()
+            .map(|l| l.to_string())
+            .collect()
+    }
+
+    fn target(destination: &str, port: Option<u16>, display: &str) -> SshTarget {
+        SshTarget::new(
+            destination.to_string(),
+            port,
+            display.to_string(),
+            display.to_string(),
+        )
+    }
+
+    /// Custom port, `user@host`: options, `-p PORT`, the destination and one
+    /// quoted remote command, in that order.
+    #[test]
+    fn the_connection_argv_has_port_destination_and_remote_command_in_order() {
+        let dir = temp_dir("argv");
+        let t = target(
+            "akshit@workstation.example",
+            Some(54322),
+            "akshit@workstation.example:54322",
+        );
+        let recorded = recorded_connect_argv(&t, &dir);
+        let expected: Vec<String> = PersistentTransport::connect_args(&t.session_args())
+            .iter()
+            .map(|a| record_line(a))
+            .collect();
+        assert_eq!(recorded, expected, "argv handed to ssh");
+        assert_eq!(recorded.len(), 11, "{recorded:?}");
+        assert_eq!(
+            recorded[..7],
+            [
+                "-T",
+                "-o",
+                "ServerAliveInterval=30",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "ConnectTimeout=10"
+            ],
+            "{recorded:?}"
+        );
+        assert_eq!(
+            recorded[7..10],
+            ["-p", "54322", "akshit@workstation.example"],
+            "port, then the destination (no `:port` suffix): {recorded:?}"
+        );
+        assert!(
+            recorded[10].starts_with("sh -c '") && recorded[10].ends_with('\''),
+            "the last argument is the one quoted remote command: {:?}",
+            recorded[10]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Default port: no `-p`, the destination is the only non-option host
+    /// argument and still comes before the remote command.
+    #[test]
+    fn the_connection_argv_without_a_port_ends_with_the_destination() {
+        let dir = temp_dir("default-port");
+        let t = target("workstation", None, "workstation");
+        let recorded = recorded_connect_argv(&t, &dir);
+        assert_eq!(recorded.len(), 9, "{recorded:?}");
+        assert_eq!(recorded[7], "workstation");
+        assert!(
+            !recorded[..8].contains(&"-p".to_string()),
+            "no -p without a custom port: {recorded:?}"
+        );
+        assert!(recorded[8].starts_with("sh -c '"), "{recorded:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Several targets (with and without a user name, with and without a
+    /// custom port): each vector ends with its own destination.
+    #[test]
+    fn several_targets_each_get_their_own_destination() {
+        for (destination, port, display, expected) in [
+            (
+                "user@server.example.com",
+                None,
+                "user@server.example.com",
+                None,
+            ),
+            (
+                "user@server.example.com",
+                Some(2222),
+                "user@server.example.com:2222",
+                Some("2222"),
+            ),
+            ("hpc", Some(2200), "hpc:2200", Some("2200")),
+            ("alpha.example", None, "alpha.example", None),
+        ] {
+            let t = target(destination, port, display);
+            let argv = PersistentTransport::connect_args(&t.session_args());
+            assert_eq!(
+                argv[argv.len() - 2],
+                destination,
+                "the destination is the last ssh argument: {argv:?}"
+            );
+            assert_ne!(argv[argv.len() - 2], display, "{argv:?}");
+            match expected {
+                Some(p) => assert!(
+                    argv.windows(2).any(|w| w[0] == "-p" && w[1] == p),
+                    "missing -p {p}: {argv:?}"
+                ),
+                None => assert!(!argv.iter().any(|a| a == "-p"), "{argv:?}"),
+            }
+        }
     }
 }

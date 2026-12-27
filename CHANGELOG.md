@@ -4,6 +4,18 @@ All notable changes to muxito are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Windows SSH destination**: the persistent-session argument builder appended
+  the custom port but never the destination, so OpenSSH received
+  `ssh -T -o … [-p PORT] "sh -c '<loop>'"` and took the remote command as the
+  hostname (`exit status 255: hostname contains invalid characters`). The
+  argument vector is now options, `-p PORT` (when a port is set), the
+  destination `[user@]host`, then the one shell-quoted remote command; the
+  destination never carries the display-only `:port` suffix.
+
 ## [0.3.0-rc.2] - 2026-12-27
 
 Second release candidate for 0.3.0, published as a **GitHub pre-release** for
