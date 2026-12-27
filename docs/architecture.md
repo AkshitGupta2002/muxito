@@ -211,12 +211,15 @@ On macOS the host CPU counters come from Mach (`host_statistics` with
 `HOST_CPU_LOAD_INFO` for the aggregate, `host_processor_info` with
 `PROCESSOR_CPU_LOAD_INFO` for the cores), not from `sysctl(KERN_CPTIME)`:
 Apple Silicon does not return the `long[CPUSTATES]` layout of `kern.cp_time`
-that the BSD sysctl implies. The Mach counters are 32-bit (`natural_t`)
-truncations of the kernel's 64-bit per-state counters, so they are accumulated
-per state with `wrapping_sub` into monotonic `u64` pairs (`CpuAccumulator`),
-which keeps the engine's `saturating_sub` deltas correct across a rollover.
-`sysctl` remains in use for memory (`hw.memsize`, `hw.pagesize`, `vm.page_*`,
-`vm.swapusage`) and host facts.
+that the BSD sysctl implies. The kernel computes those counters on demand from
+the scheduler's periodic processor-usage recount, in 10 ms ticks carried as
+32-bit `natural_t` values, so they advance about once a second; a sample that
+does not cross a recount has a zero delta and is reported as unknown rather
+than as 0 %. Because the counters are 32-bit they are accumulated per state
+with `wrapping_sub` into monotonic `u64` pairs (`CpuAccumulator`), which keeps
+the engine's `saturating_sub` deltas correct across a rollover and a changed
+processor count. `sysctl` remains in use for memory (`hw.memsize`,
+`hw.pagesize`, `vm.page_*`, `vm.swapusage`) and host facts.
 
 The engine (`build_metrics`, attribution, aggregation), the remote payload
 parser (which converts remote pages and ticks into the same normalized

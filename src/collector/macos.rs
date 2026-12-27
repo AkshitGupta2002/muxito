@@ -25,13 +25,18 @@
 //! * Host CPU counters come from Mach, not from `sysctl(KERN_CPTIME)`: on
 //!   Apple Silicon the `kern.cp_time` sysctl does not return the
 //!   `CPUSTATES`-worth of `long`s the BSD layout implies, so the read failed
-//!   there. `host_statistics` and `host_processor_info` are the interfaces
-//!   `top` and psutil use on both architectures. Their counters are
-//!   `natural_t` (32-bit) truncations of the kernel's 64-bit per-state
-//!   counters, in scheduler ticks; only deltas are used, so the unit does not
-//!   matter. The truncation does: `CpuAccumulator` takes per-state deltas
-//!   with `wrapping_sub` (a rollover is a small positive step, not a negative
-//!   jump) and sums them into monotonic 64-bit counters.
+//!   there. `host_statistics(HOST_CPU_LOAD_INFO)` and
+//!   `host_processor_info(PROCESSOR_CPU_LOAD_INFO)` are the interfaces `top`
+//!   and psutil use on both architectures. The kernel computes those counters
+//!   on demand from the scheduler's periodic processor-usage recount
+//!   (`processor_cpu_load_info`), in 10 ms ticks, as 32-bit `natural_t`
+//!   values, so they advance roughly once a second rather than at every tick;
+//!   a sampling interval that does not cross a recount shows a zero delta,
+//!   which the engine reports as unknown rather than 0 %. Only deltas are
+//!   used, so the tick unit does not matter. The width does: `CpuAccumulator`
+//!   takes per-state deltas with `wrapping_sub` (a rollover is a small
+//!   positive step, not a negative jump) and sums them into monotonic 64-bit
+//!   counters.
 //! * "Resident memory" is `pti_resident_size` (resident pages of the task),
 //!   the same notion as Linux `rss` pages × page size: an estimate that
 //!   counts shared pages per process.
@@ -886,23 +891,51 @@ mod tests {
 
     #[test]
     fn repeated_samples_never_go_backwards() {
+        // The kernel refreshes the host CPU counters at a host-dependent
+        // cadence; on virtualised macOS they can advance only about once per
+        // second, so a single short window is not guaranteed to show progress.
+        // Poll for it (up to 4.5 s) and check monotonicity on every sample.
         let first = cpu_times().expect("first sample");
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        let second = cpu_times().expect("second sample");
-        assert!(
-            second.total > first.total,
-            "no CPU tick passed in 150 ms: {} -> {}",
-            first.total,
-            second.total
-        );
-        assert!(second.idle >= first.idle);
-        assert_eq!(second.per_core.len(), first.per_core.len());
-        for (before, after) in first.per_core.iter().zip(&second.per_core) {
+        let baseline_total = first.total;
+        let mut previous = first;
+        let mut advanced = false;
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let current = cpu_times().expect("later sample");
             assert!(
-                after.0 >= before.0 && after.1 >= before.1,
-                "per-core counters went backwards: {before:?} -> {after:?}"
+                current.total >= previous.total,
+                "host CPU total went backwards: {} -> {}",
+                previous.total,
+                current.total
             );
-            assert!(after.1 <= after.0);
+            assert!(
+                current.idle >= previous.idle,
+                "host CPU idle went backwards: {} -> {}",
+                previous.idle,
+                current.idle
+            );
+            assert_eq!(
+                current.per_core.len(),
+                previous.per_core.len(),
+                "processor count changed while sampling"
+            );
+            for (before, after) in previous.per_core.iter().zip(&current.per_core) {
+                assert!(
+                    after.0 >= before.0 && after.1 >= before.1,
+                    "per-core counters went backwards: {before:?} -> {after:?}"
+                );
+                assert!(after.1 <= after.0);
+            }
+            let progressed = current.total > baseline_total;
+            previous = current;
+            if progressed {
+                advanced = true;
+                break;
+            }
         }
+        assert!(
+            advanced,
+            "host CPU counters did not advance in 4.5 s (total stayed at {baseline_total})"
+        );
     }
 }
