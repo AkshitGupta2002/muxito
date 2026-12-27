@@ -93,7 +93,7 @@ installation untouched.
 
 | Option | Effect |
 | --- | --- |
-| `--version <TAG>` | install a specific release, for example `--version v0.3.0` (or `0.3.0`); a pre-release needs its tag, for example `v0.3.0-rc.1` |
+| `--version <TAG>` | install a specific release, for example `--version v0.3.0` (or `0.3.0`); a pre-release needs its tag, for example `v0.3.0-rc.2` |
 | `--no-gpu` | install the build without NVIDIA/NVML support |
 | `--dir <PATH>` | install into `<PATH>` instead of `~/.local/bin` |
 | `-h`, `--help` | show usage |
@@ -112,7 +112,7 @@ curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install
 
 ### Pre-release versions (release candidates)
 
-Tags with a SemVer pre-release suffix, for example `v0.3.0-rc.1`, are published
+Tags with a SemVer pre-release suffix, for example `v0.3.0-rc.2`, are published
 as **GitHub pre-releases**. GitHub never marks a pre-release as "latest", so
 the installer's default (the `/releases/latest` endpoint) keeps choosing the
 latest stable release (`v0.2.0` while 0.3.0 is a candidate). To install a
@@ -120,17 +120,17 @@ pre-release, name its tag — and take the installer from that tag so the script
 matches the release it installs:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/v0.3.0-rc.1/install.sh \
-  | sh -s -- --version v0.3.0-rc.1
+curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/v0.3.0-rc.2/install.sh \
+  | sh -s -- --version v0.3.0-rc.2
 ```
 
 ```powershell
 # Windows: the installer of the pre-release, pinned to the same version
-irm https://raw.githubusercontent.com/AkshitGupta2002/muxito/v0.3.0-rc.1/install.ps1 -OutFile install.ps1
-powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.3.0-rc.1
+irm https://raw.githubusercontent.com/AkshitGupta2002/muxito/v0.3.0-rc.2/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.3.0-rc.2
 ```
 
-The archives keep the usual names (`muxito-v0.3.0-rc.1-linux-x86_64.tar.gz`,
+The archives keep the usual names (`muxito-v0.3.0-rc.2-linux-x86_64.tar.gz`,
 `…-macos-arm64.tar.gz`, `…-windows-x86_64.zip`, …) and are attached to the
 pre-release with their `.sha256` files and `SHA256SUMS`.
 
@@ -235,6 +235,58 @@ notepad install.ps1
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
+### PowerShell execution policy
+
+On a default Windows installation the PowerShell execution policy is
+`Restricted`, so running the downloaded script directly is refused:
+
+```text
+.\install.ps1 : File ...\install.ps1 cannot be loaded because running scripts
+is disabled on this system.
+```
+
+Two ways that work without changing the machine's policy:
+
+```powershell
+# 1. Run it in a process that bypasses the policy for this invocation only
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+
+# 2. Or pipe the download into the current session, which is not a script file
+irm https://raw.githubusercontent.com/AkshitGupta2002/muxito/main/install.ps1 | iex
+```
+
+`-ExecutionPolicy Bypass` on the `powershell` command line applies to that one
+process; `install.ps1` itself never touches the execution policy, and the
+installer needs no administrator rights either way. In the **Windows
+PowerShell 7** (`pwsh`) prompt the same command is
+`pwsh -ExecutionPolicy Bypass -File .\install.ps1`.
+
+### After installing: PATH in PowerShell and in Git Bash
+
+`install.ps1` installs `muxito.exe` to `%LOCALAPPDATA%\Programs\muxito` and
+prints the line to use it in the current PowerShell session:
+
+```powershell
+$env:Path = "$env:LOCALAPPDATA\Programs\muxito;$env:Path"
+```
+
+With `-AddToPath` it appends the directory to the *user* `PATH`; shells that
+were already open (and Git Bash windows that started before the change) keep
+the old `PATH` until they are restarted.
+
+Git Bash does **not** get that directory from the Windows user `PATH` of an
+already running session, so `muxito` can report `bash: muxito: command not
+found` right after a successful install. Add it for the current Git Bash
+window:
+
+```bash
+export PATH="$LOCALAPPDATA/Programs/muxito:$PATH"
+muxito --version
+```
+
+or open a new Git Bash window (it reads the updated user `PATH` at start), or
+call the absolute path `"$LOCALAPPDATA/Programs/muxito/muxito.exe"`.
+
 If `ssh.exe` is missing, the installer explains how to enable the OpenSSH
 client (`Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0` in an
 elevated PowerShell); without it muxito cannot reach remote hosts. Putting the
@@ -277,8 +329,10 @@ tmux; that is expected, not an installation error. Continue with the
 
 ## PATH troubleshooting
 
-This applies to Cargo installs (build from source); for the standalone binary
-see the `~/.local/bin` section under "Quick install" above.
+This section applies to Cargo installs (build from source); for the standalone
+binary see the `~/.local/bin` section under "Quick install" above, and the
+Windows/Git Bash notes under
+[Windows: install.ps1](#after-installing-path-in-powershell-and-in-git-bash).
 
 After `cargo install --path .`, `muxito` may still report
 `muxito: command not found`. That usually means `~/.cargo/bin` is not on your

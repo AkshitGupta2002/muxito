@@ -122,8 +122,12 @@ touched, so the final release can wait for the manual acceptance tests:
    missing (`tests/release_test.sh` checks this too). Record what the automated
    CI runs cover, what is only cross-compiled, and which manual checks are
    still pending.
-3. Run the local gate; push the release branch and wait for all six CI jobs.
-4. Tag the release branch and push the tag (never move or reuse a candidate
+3. Point the release-specific install examples at the new tag: the pre-release
+   blocks in `README.md` and `docs/installation.md` (the tag-pinned
+   `install.sh`/`install.ps1` commands), the `--version`/`-Version` examples in
+   their option tables and the archive names in the notes.
+4. Run the local gate; push the release branch and wait for all six CI jobs.
+5. Tag the release branch and push the tag (never move or reuse a candidate
    tag; the next candidate is `-rc.N+1`):
 
    ```bash
@@ -131,7 +135,7 @@ touched, so the final release can wait for the manual acceptance tests:
    git push origin vX.Y.Z-rc.N        # starts .github/workflows/release.yml
    ```
 
-5. A tag whose version contains a hyphen is a pre-release: the workflow runs
+6. A tag whose version contains a hyphen is a pre-release: the workflow runs
    `gh release create --prerelease --latest=false` (and
    `gh release edit --prerelease --latest=false` when the release already
    exists), so the newest stable release stays "latest". Both installers ask
@@ -140,7 +144,7 @@ touched, so the final release can wait for the manual acceptance tests:
    release notes start with a pre-release banner that names the explicit
    install commands and uses the installer scripts of the tag itself
    (`raw.githubusercontent.com/<owner>/<repo>/<tag>/install.sh` / `install.ps1`).
-6. Installing the candidate requires naming it: `--version vX.Y.Z-rc.N` on
+7. Installing the candidate requires naming it: `--version vX.Y.Z-rc.N` on
    Linux/macOS, `-Version vX.Y.Z-rc.N` on Windows (with or without the `v`).
 
 After acceptance, finish the release on the same branch: set the version to

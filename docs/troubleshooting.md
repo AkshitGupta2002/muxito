@@ -51,6 +51,9 @@ installation.
 | `unsupported operating system: …` on a Windows shell | Use `install.ps1` in PowerShell; `install.sh` is for Linux and macOS. |
 | macOS refuses to start the binary (Gatekeeper) | The archives are unsigned and not notarised. Allow the binary in *Privacy & Security*, or build from source. |
 | `irm … | iex` blocked by the execution policy | Run the script explicitly: `powershell -ExecutionPolicy Bypass -File install.ps1` (the policy itself is not changed). |
+| `.\install.ps1 cannot be loaded because running scripts is disabled on this system` | Windows ships with the PowerShell execution policy `Restricted`. Run `powershell -ExecutionPolicy Bypass -File .\install.ps1` (that one process only) or `irm … \| iex`. Do not change the machine policy for an installer. |
+| `bash: muxito: command not found` in Git Bash right after `install.ps1` | `install.ps1` installs to `%LOCALAPPDATA%\Programs\muxito`, which a Git Bash window opened before the install does not have on its `PATH`. Run `export PATH="$LOCALAPPDATA/Programs/muxito:$PATH"`, open a new Git Bash window, or use `"$LOCALAPPDATA/Programs/muxito/muxito.exe"`. |
+| `-AddToPath` was used but `muxito` is still not found | The user `PATH` is read when a shell starts: open a new PowerShell/Git Bash window. |
 | Windows: `ssh.exe` not found | Enable the OpenSSH client: `Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0` in an elevated PowerShell. |
 | `tmux was not found on PATH` / `ssh was not found on PATH` | Warnings only: the binary is installed, but local monitoring needs tmux and remote hosts need an OpenSSH client. |
 
@@ -166,10 +169,31 @@ most frequent entries:
 | Symptom | Fix |
 | --- | --- |
 | `Permission denied (publickey)` | Test `ssh -p PORT user@host true`; fix keys, agent or `~/.ssh/config`. |
+| `Permission denied (password,publickey)` right after a wrong password | An empty or wrong answer was sent. Retry (restart muxito) and type the password again; on Windows the prompt comes from muxito (see below). |
+| No password prompt appears | The prompt is only shown when muxito runs in a terminal (PowerShell, cmd, Git Bash, a Unix terminal); it is asked before the dashboard takes over the screen. If `SSH_ASKPASS` is set in your environment, muxito leaves your helper in charge. |
 | `Host key verification failed` | Verify the fingerprint and update `~/.ssh/known_hosts` yourself; muxito never disables verification. |
 | `Connection refused` / `Connection timed out` | Wrong port or unreachable host: check `--port`, `Port` in `~/.ssh/config`, VPN, firewall. |
 | Host marked `!` after a network interruption | Worker calls are non-interactive; restart muxito so it can re-authenticate. |
 | `failed to run ssh: No such file or directory` | The OpenSSH client is not installed where muxito runs. |
+
+### How muxito asks for SSH credentials
+
+- **Unix (Linux, macOS):** OpenSSH's own prompt appears on your terminal when
+  muxito opens the multiplexed connection (`ControlMaster=yes`) before the
+  dashboard starts. `/dev/tty` is used, so piped stdin/stdout do not matter.
+- **Windows:** the persistent session keeps `ssh`'s stdin/stdout for its
+  protocol, so OpenSSH cannot prompt by itself (Microsoft's `ssh.exe` waits on
+  a console it may not have, Git's MSYS2 `ssh` sends an empty password when
+  `/dev/tty` is unreachable). muxito sets `SSH_ASKPASS` to its own executable
+  and `SSH_ASKPASS_REQUIRE=force`, and marks that child with
+  `MUXITO_SSH_ASKPASS=1`; started that way, muxito prints OpenSSH's prompt
+  (`user@host's password:`, `Enter passphrase for key ...:`, or the host-key
+  fingerprint question) on your terminal with echo turned off, reads one line
+  and writes **only** the answer to the pipe OpenSSH reads.
+- The answer is never stored, cached, logged or put on a command line, and
+  host-key verification stays OpenSSH's: the fingerprint is shown, `no` or a
+  wrong fingerprint aborts, and a changed known key is refused. An
+  `SSH_ASKPASS` you set yourself is left untouched.
 
 ### Metrics stopped updating (STALE)
 

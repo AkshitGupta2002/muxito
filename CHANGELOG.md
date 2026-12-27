@@ -4,7 +4,57 @@ All notable changes to muxito are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0-rc.2] - 2026-12-27
+
+Second release candidate for 0.3.0, published as a **GitHub pre-release** for
+manual acceptance testing. It fixes the Windows SSH defects found while
+accepting 0.3.0-rc.1 on native Windows: SSH password authentication never
+prompted, the remote command was not shell-quoted, OpenSSH diagnostics were
+discarded and a host that never answered was shown as an empty workstation
+with a sample age of more than 20,000 days. `v0.2.0` remains the latest stable
+release; a candidate is only installed when its tag is named explicitly
+(`--version v0.3.0-rc.2` on Linux and macOS, `-Version v0.3.0-rc.2` on
+Windows).
+
+### Validation status of this candidate
+
+Automated on native runners (`.github/workflows/ci.yml`, all six jobs green on
+`release/v0.3.0` before this tag is pushed):
+
+- **Linux x86_64** (ubuntu-22.04, glibc 2.35 baseline), native: `cargo fmt
+  --check`, clippy with and without the `gpu` feature, `cargo test` (151 unit
+  + 2 askpass CLI + 5 CLI + 5 SSH integration tests, with and without GPU
+  support), `tests/install_test.sh` (33 cases against a fake release mirror,
+  run with the pre-release tag), `tests/release_test.sh` and a release build.
+- **macOS 15, Apple Silicon** (native arm64): clippy, the same test suites
+  against the native libproc/Mach collector (4 SSH integration tests; the
+  one that needs a Linux remote host is compiled for Linux only),
+  `tests/install_test.sh` on macOS and a native release build.
+- **Windows x86_64** (native): clippy, unit tests (120), release build,
+  PowerShell parser check of `install.ps1`, the PowerShell installer suite
+  (15 cases, local archive mode, run with the pre-release tag) and packaging.
+
+Cross-compiled only, **not** executed natively:
+
+- **macOS Intel** (`x86_64-apple-darwin`): built on the Apple Silicon runner
+  and compile-checked with `cargo check --all-targets`.
+
+Verified locally with a real SSH server (`sh tests/ssh_live_test.sh`): the
+real OpenSSH client authenticates with a password through the askpass helper,
+with a key (no prompt) and with an encrypted key (passphrase via askpass), on
+a custom port, confirms an unknown host key, reuses the recorded key strictly,
+refuses a changed key, reports `Permission denied` with the exit status for a
+rejected password, and reuses one connection for several collection cycles and
+a pane capture.
+
+Pending manual acceptance tests before 0.3.0 final:
+
+- Windows: installing this candidate with the native PowerShell installer
+  (`install.ps1 -Version v0.3.0-rc.2`) and confirming the muxito password and
+  host-key prompts appear (echo off) on the terminal.
+- Windows → Linux: monitoring a real Linux workstation over SSH with a custom
+  port (`muxito --host user@host --port <port>`), including a wrong password.
+- macOS: installing and running the Apple Silicon archive on a real machine.
 
 ### Fixed
 
@@ -46,6 +96,23 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   server (password, key, key passphrase, custom port, host-key verification,
   rejected password, connection reuse, pane capture).
 - `tests/askpass_cli.rs`: the askpass helper mode of the binary.
+
+### Documentation
+
+- The SSH credential prompt is documented as what it is: OpenSSH's
+  `SSH_ASKPASS` hook with `SSH_ASKPASS_REQUIRE=force`, pointing at muxito
+  itself (`MUXITO_SSH_ASKPASS=1`); the answer is typed on the terminal with
+  echo off and only ever written to the pipe OpenSSH reads (`README.md`,
+  `docs/remote-monitoring.md`, `docs/user-manual.md`,
+  `docs/ssh-architecture.md`, `docs/troubleshooting.md`).
+- `docs/installation.md` and `docs/troubleshooting.md` cover two things found
+  during manual acceptance on Windows: PowerShell refusing to run
+  `.\install.ps1` under the default execution policy (use
+  `powershell -ExecutionPolicy Bypass -File install.ps1`, which does not
+  change the policy), and `muxito` not being found in Git Bash after
+  `install.ps1` installed it to `%LOCALAPPDATA%\Programs\muxito` (add that
+  directory to the Git Bash `PATH` for the session or re-open the terminal
+  after `-AddToPath`).
 
 ## [0.3.0-rc.1] - 2026-12-27
 

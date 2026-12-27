@@ -89,6 +89,31 @@ After the master connection exists, every sample and preview uses it with
 same `ControlPath`. When muxito exits it closes the master (`ssh -O exit`) and
 removes its control directory.
 
+### Windows: one persistent session, prompts through `SSH_ASKPASS`
+
+Windows OpenSSH has no `ControlMaster`, so muxito keeps **one** `ssh -T`
+process per host instead and speaks a small line protocol over its
+stdin/stdout (sample cycles, pane captures, `ping`, `quit`). Because those
+pipes belong to the protocol, OpenSSH cannot prompt on its own there:
+Microsoft's `ssh.exe` waits on a console that a redirected session may not
+have, and Git's MSYS2 `ssh` cannot open `/dev/tty` under a native parent and
+would send an empty password.
+
+Muxito therefore uses OpenSSH's documented askpass hook for its `ssh` child:
+
+- `SSH_ASKPASS=<path to muxito.exe>` and `SSH_ASKPASS_REQUIRE=force`, plus
+  `MUXITO_SSH_ASKPASS=1` so muxito recognizes the invocation;
+- OpenSSH runs `muxito.exe "<prompt>"` for a password, a key passphrase and
+  the host-key confirmation question; muxito prints the prompt on your
+  terminal with echo turned off (via the console, `CONIN$`/`CONOUT$`), reads
+  one line and writes only the answer to the pipe OpenSSH reads;
+- nothing is stored, cached, logged or added to a command line, and an
+  `SSH_ASKPASS` you set yourself is left untouched;
+- `BatchMode` is not forced for this initial connection, so the prompt can
+  appear; after it, the authenticated session is reused for every cycle and
+  preview. If the session dies later the host stays failed until muxito is
+  restarted, as on Unix.
+
 ## SSH configuration, aliases and jump hosts
 
 Because OpenSSH is invoked normally, your `~/.ssh/config` is honoured in full:

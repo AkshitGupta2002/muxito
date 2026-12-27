@@ -201,16 +201,37 @@ SHA-256, inspects the archive entries, installs `muxito.exe` into
 first? Download `install.ps1`, review it, then run
 `powershell -ExecutionPolicy Bypass -File install.ps1`.
 
+Two Windows details that come up in practice:
+
+- **Execution policy.** `.\install.ps1` (and any local `.ps1` file) is refused
+  on a default Windows setup with *"… cannot be loaded because running scripts
+  is disabled on this system"*. Use `irm … | iex` as above, or
+  `powershell -ExecutionPolicy Bypass -File install.ps1`, which bypasses the
+  policy for that one process and does not change the machine's policy.
+- **Git Bash `PATH`.** `install.ps1` installs to `%LOCALAPPDATA%\Programs\muxito`,
+  which PowerShell finds by itself; a Git Bash window opened *before* the
+  install (or without `-AddToPath`) does not have it on its `PATH` yet. In
+  that shell either run the absolute path or add the directory for the
+  session:
+
+  ```bash
+  export PATH="$LOCALAPPDATA/Programs/muxito:$PATH"
+  muxito --version
+  ```
+
+  After `install.ps1 -AddToPath`, open a new Git Bash window (the user `PATH`
+  is read at shell start).
+
 | Option (`install.sh`) | Effect |
 | --- | --- |
-| `--version <TAG>` | install a specific release, for example `--version v0.3.0` (or `0.3.0`); a pre-release needs its tag, for example `v0.3.0-rc.1` |
+| `--version <TAG>` | install a specific release, for example `--version v0.3.0` (or `0.3.0`); a pre-release needs its tag, for example `v0.3.0-rc.2` |
 | `--no-gpu` | install the build without NVIDIA/NVML support (Linux) |
 | `--dir <PATH>` | install into `<PATH>` instead of `~/.local/bin` |
 | `--help` | show usage |
 
 | Option (`install.ps1`) | Effect |
 | --- | --- |
-| `-Version <TAG>` | install a specific release, for example `-Version v0.3.0`; a pre-release needs its tag, for example `v0.3.0-rc.1` |
+| `-Version <TAG>` | install a specific release, for example `-Version v0.3.0`; a pre-release needs its tag, for example `v0.3.0-rc.2` |
 | `-Dir <PATH>` | install directory (default `%LOCALAPPDATA%\Programs\muxito`) |
 | `-AddToPath` | append the install directory to the user `PATH` |
 | `-Archive <ZIP> -Checksum <FILE>` | install from an archive that is already on disk |
@@ -236,7 +257,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 ### Pre-release versions (release candidates)
 
-Pre-release tags such as `v0.3.0-rc.1` are published as GitHub **pre-releases**:
+Pre-release tags such as `v0.3.0-rc.2` are published as GitHub **pre-releases**:
 they are never "latest", and both installers keep installing the latest stable
 release unless the version is named explicitly. The installer scripts of a
 pre-release are available under its tag, so the installation is pinned to the
@@ -244,13 +265,13 @@ candidate instead of `main`:
 
 ```bash
 # Linux / macOS: the release candidate of 0.3.0
-curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/v0.3.0-rc.1/install.sh | sh -s -- --version v0.3.0-rc.1
+curl -fsSL https://raw.githubusercontent.com/AkshitGupta2002/muxito/v0.3.0-rc.2/install.sh | sh -s -- --version v0.3.0-rc.2
 ```
 
 ```powershell
 # Windows (PowerShell): the release candidate of 0.3.0
-irm https://raw.githubusercontent.com/AkshitGupta2002/muxito/v0.3.0-rc.1/install.ps1 -OutFile install.ps1
-powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.3.0-rc.1
+irm https://raw.githubusercontent.com/AkshitGupta2002/muxito/v0.3.0-rc.2/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.3.0-rc.2
 ```
 
 `--version`/`-Version` accept the tag with or without the leading `v`. Without
@@ -412,9 +433,17 @@ How it works:
   one connection per host (`ControlMaster=yes`) so OpenSSH itself can prompt
   for a password, key passphrase or host-key confirmation. That connection is
   then reused for every sample and preview (`BatchMode=yes`), so you type a
-  password at most once per host per run.
+  password at most once per host per run. On Windows, where OpenSSH has no
+  connection multiplexing, muxito keeps one `ssh` process per host whose
+  stdin/stdout carry the collection protocol; OpenSSH's own prompts therefore
+  go through its `SSH_ASKPASS` hook (`SSH_ASKPASS_REQUIRE=force`), with muxito
+  itself as the helper: it shows the prompt on your terminal with echo off and
+  writes only your answer to OpenSSH. Keys, `ssh-agent`, passwords and
+  passphrases all work, and the host-key fingerprint question is still
+  OpenSSH's.
 - **Host-key verification is never disabled**, and muxito never reads, stores
-  or prints credentials.
+  or prints credentials (the askpass answer only travels through a pipe to
+  `ssh`).
 - **One batched, read-only round trip per host per cycle**: a small POSIX `sh`
   script is streamed over stdin, and previews are separate capped
   `tmux capture-pane -p` calls for the panes you are looking at.

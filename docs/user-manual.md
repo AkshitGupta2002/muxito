@@ -349,6 +349,13 @@ passphrase or confirmation of an unknown host key. That authenticated
 connection is reused for every sample and preview afterwards (`ControlPath`,
 `ControlPersist=300`), so you type a password at most once per host per run.
 
+On Windows there is no `ControlMaster`; muxito keeps one `ssh` process per host
+whose stdin/stdout carry its protocol, and hands OpenSSH's prompts to itself
+through OpenSSH's `SSH_ASKPASS` hook (`SSH_ASKPASS_REQUIRE=force`): the same
+password, passphrase and host-key questions appear on your terminal (echo off)
+and only your answer is written to OpenSSH. Keys, `ssh-agent`, passwords and
+passphrases work the same way as on Unix.
+
 muxito never reads, stores, prints or passes credentials, and never disables
 host-key verification. The SSH connection is closed when muxito exits.
 
